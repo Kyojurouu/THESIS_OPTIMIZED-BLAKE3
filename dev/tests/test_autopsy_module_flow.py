@@ -209,6 +209,7 @@ def install_stubs(world):
                                                      InputStreamReader=InputStreamReader),
         "java.awt": _module("java.awt", Desktop=object),
         "java.lang": _module("java.lang", ProcessBuilder=ProcessBuilder, String=JString,
+                             Exception=Exception,  # java.lang.Exception (caught as JavaException)
                              System=types.SimpleNamespace(nanoTime=time.perf_counter_ns,
                                                           getProperty=lambda key: world["home"])),
         "java.security": _module("java.security", MessageDigest=MessageDigest),
@@ -368,9 +369,16 @@ class AutopsyModuleFlowTests(unittest.TestCase):
         self.assertEqual(self.runs["R1"]["pending_artifacts"], [])  # no BLAKE3 artifacts for R runs
 
     def test_directories_and_unallocated_blocks_are_skipped_with_reason(self):
-        skipped = {r["name"]: r for r in self.file_rows("C4") if r["status"] == "skipped"}
-        self.assertEqual(set(skipped), {"folder", "Unalloc_1"})
-        self.assertTrue(all(r.get("reason") for r in skipped.values()))
+        # Module 5.6.2 keeps skipped items in the running totals and the file list
+        # CSV (bounded memory), not in the in-memory report rows.
+        stats = self.runs["C4"]
+        totals = stats["totals"][str(self.image.getId())]
+        self.assertEqual(totals["skipped"], 2)
+        reasons = totals["skip_reasons"]
+        self.assertEqual(sum(reasons.values()), 2)
+        self.assertTrue(any("Directory" in reason for reason in reasons), reasons)
+        self.assertTrue(any("Unallocated" in reason for reason in reasons), reasons)
+        self.assertEqual(stats["skipped"], 2)
 
     def test_batching_only_in_c2_and_c4_and_only_below_32_mib(self):
         for code in ("C0", "C1", "C2", "C3", "C4", "R1", "R2"):
