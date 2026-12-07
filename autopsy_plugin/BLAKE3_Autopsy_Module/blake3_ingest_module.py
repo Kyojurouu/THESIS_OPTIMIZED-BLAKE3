@@ -15,6 +15,9 @@ Implements the Autopsy integration of thesis Chapter 3 (Sections 3.4-3.5):
   individual requests for files of 32 MiB and above;
 * an untimed warm-up read of every file and of the evidence source before the
   timed request, so the evaluated pass does not pay a cold cache;
+* bounded memory on large images: files are hashed and verified in groups of
+  BLAKE3_PENDING_CHUNK, artifact data waits in a spool file on disk instead of
+  in memory, and progress is posted to the Ingest Inbox;
 * exact byte-count and digest-format validation, the empty-input test vector,
   a batch probe and a profile probe at startup, and engine restart on failure;
 * optional verification passes after hashing (baseline BLAKE3, MD5, SHA-256 in
@@ -34,6 +37,26 @@ Test switches (environment variables, tuning only):
                          data stream in step after a read error (64 MiB)
   BLAKE3_WARMUP_MAX_BYTES  largest input given an untimed warm-up read
                          (default: half of physical memory)
+  BLAKE3_PENDING_CHUNK   files each ingest thread holds before hashing and
+                         verifying them as one group (2000); memory only,
+                         batching still follows Table 8 (32 files per request)
+  BLAKE3_PROGRESS_INTERVAL  seconds between progress messages in the Ingest
+                         Inbox (300; 0 turns them off)
+
+  BLAKE3_POST_ARTIFACTS  0 = do not post BLAKE3 artifacts to the case (for
+                         repeated trial runs on one case; timings unaffected)
+  BLAKE3_FILE_LIST_CSV   0 = do not write the full per-file list CSV
+  BLAKE3_REPORT_SAMPLE_ROWS / BLAKE3_REPORT_PROBLEM_ROWS  rows listed in the
+                         HTML per-file table (1000 hashed files / 20000 problems)
+
+5.6.1: Java exceptions from Autopsy (TskCoreException on damaged deleted
+files) are caught like Python exceptions (_CATCHABLE), and stopping an engine
+kills its whole process tree (PyInstaller launcher and engine child).
+5.6.2: report and trials-CSV figures come from running totals kept for every
+file (no 100,000-row limit); the evidence-source result is always kept; the
+HTML lists problem files plus a sample, and every file goes to a CSV next to
+the report; artifact posting can be turned off for trial runs; the trials CSV
+also records the verification-pass totals.
 
 Install this file, optimized_blake3_hasher.exe and autopsy-logo.png together in
 one Autopsy Python module directory.
@@ -57,6 +80,7 @@ from java.awt import Desktop
 from java.lang import ProcessBuilder
 from java.lang import String as JString
 from java.lang import System
+from java.lang import Exception as JavaException
 from java.security import MessageDigest
 from java.util import ArrayList
 from java.util import Vector
@@ -85,17 +109,25 @@ from org.sleuthkit.datamodel import BlackboardAttribute
 from org.sleuthkit.datamodel import TskData
 
 
+# Jython does not catch Java exceptions with a plain Python Exception handler.
+# Autopsy's AbstractFile.read() throws org.sleuthkit.datamodel.TskCoreException
+# (a Java exception) for deleted, damaged files it cannot extract (for example
+# "ntfs_uncompress_compunit: Phrase token offset is too large"). Every handler in
+# this module therefore catches _CATCHABLE, so such a read error is recorded as an
+# unreadable file instead of escaping in the middle of an engine request.
+# java.lang.Error (e.g. OutOfMemoryError) is deliberately not included.
+_CATCHABLE = (Exception, JavaException)
+
 MODULE_NAME = "Optimized BLAKE3 Hasher"
-MODULE_VERSION = "5.5.0"
-MODULE_BUILD = "2026-11-30-robust-recovery-r7"
+MODULE_VERSION = "5.6.2"
+MODULE_BUILD = "2026-12-05-exact-totals-r10"
 KNOWN_EMPTY = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
-MAX_REPORT_ROWS = 100000
 
 
 def _environment_integer(name, default_value, minimum=1):
     try:
         return max(int(minimum), int(os.environ.get(name, str(default_value))))
-    except Exception:
+    except _CATCHABLE:
         return max(int(minimum), int(default_value))
 
 
@@ -118,6 +150,22 @@ COMPARE_EVERY_FILE = (
 POST_ALL_FILE_ARTIFACTS = (
     os.environ.get("BLAKE3_POST_ALL_FILE_ARTIFACTS", "1").strip().lower()
     in ("1", "true", "yes", "on")
+)
+# Report rows kept in memory for the HTML per-file table only. Every total in
+# the report and the trials CSV comes from running totals kept for every file
+# (_add_to_totals), and every file is written to the file list CSV.
+REPORT_SAMPLE_ROWS = _environment_integer("BLAKE3_REPORT_SAMPLE_ROWS", 1000, minimum=0)
+REPORT_PROBLEM_ROWS = _environment_integer("BLAKE3_REPORT_PROBLEM_ROWS", 20000, minimum=0)
+MAX_REPORT_ROWS = REPORT_SAMPLE_ROWS + REPORT_PROBLEM_ROWS
+# Trial runs re-ingest the same case many times; posting one artifact per file
+# per run would grow the case database each time. Off (0) skips posting only.
+POST_ARTIFACTS = (
+    os.environ.get("BLAKE3_POST_ARTIFACTS", "1").strip().lower()
+    not in ("0", "false", "no", "off")
+)
+FILE_LIST_CSV = (
+    os.environ.get("BLAKE3_FILE_LIST_CSV", "1").strip().lower()
+    not in ("0", "false", "no", "off")
 )
 EVIDENCE_CACHE_WARMUP = (
     os.environ.get("BLAKE3_EVIDENCE_CACHE_WARMUP", "1").strip().lower()
@@ -173,7 +221,7 @@ def _physical_memory_bytes():
                 value = int(method())
                 if value > 0:
                     return value
-    except Exception:
+    except _CATCHABLE:
         pass
     return None
 
@@ -192,6 +240,16 @@ WARMUP_MAX_BYTES = _environment_integer(
 # Each ingest thread holds its own queue so total in-flight = BATCH_WINDOW × threads.
 # Same variable and default as optimized_blake3.BATCH_WINDOW (engine and app).
 BATCH_WINDOW = _environment_integer("BLAKE3_BATCH_WINDOW", 32)
+# ── Memory bound for large images ────────────────────────────────────────────
+# Each file ingest thread holds at most this many queued files. When the queue
+# is full, those files get their evaluated pass and, straight after, their
+# verification passes; then their memory is released. This is not the Table 8
+# batch: inside every group, files below BLAKE3_SMALL_FILE_LIMIT are still sent
+# BATCH_WINDOW per request, and a partly filled batch carries over to the next
+# group, so batches are only partial at the very end, as before.
+PENDING_CHUNK_FILES = _environment_integer("BLAKE3_PENDING_CHUNK", 2000)
+# Seconds between Ingest Inbox progress messages (0 = none).
+PROGRESS_INTERVAL_S = _environment_integer("BLAKE3_PROGRESS_INTERVAL", 300, minimum=0)
 # Files at or above this size bypass the batch queue and use the single-file
 # path so they can benefit from native tree parallelism in the sidecar.
 # Must match BLAKE3_SMALL_FILE_LIMIT set on the sidecar process.
@@ -231,7 +289,7 @@ def _parse_buffer_tiers(text):
                                 if v < 1024 or v > 256 * 1024 * 1024]:
             raise ValueError("expected six sizes between 1 KiB and 256 MiB")
         return tuple(values), ""
-    except Exception as exc:
+    except _CATCHABLE as exc:
         return TABLE7_BUFFER_TIERS, "BLAKE3_BUFFER_TIERS ignored (%s); Table 7 used" % exc
 
 
@@ -328,6 +386,22 @@ AUTOPSY_TRIAL_COLUMNS = (
     # Added in 5.5.0: recovery counters, so a run that needed an engine
     # restart or a batch re-send can be excluded from the trials.
     "engine_restarts", "batch_fallbacks", "unreadable_items",
+    # Added in 5.6.2: verification-pass totals over the same run, so each run
+    # also gives baseline BLAKE3 (the C0 profile), MD5 and SHA-256 figures.
+    "verified_files",
+    "baseline_blake3_ms", "baseline_blake3_mib_s",
+    "md5_ms", "md5_mib_s", "sha256_ms", "sha256_mib_s",
+    "evidence_baseline_blake3_ms", "evidence_md5_ms", "evidence_sha256_ms",
+    "artifacts_posted",
+)
+# Columns of the per-file list CSV written next to the report (every file).
+FILE_LIST_COLUMNS = (
+    "data_source_id", "source_kind", "object_id", "name", "category", "size_bytes",
+    "status", "error", "reason", "digest", "baseline_blake3_digest",
+    "baseline_blake3_matches", "md5", "sha256", "md5_matches_autopsy",
+    "sha256_matches_autopsy", "end_to_end_elapsed_ms", "engine_elapsed_ms",
+    "baseline_blake3_elapsed_ms", "md5_elapsed_ms", "sha256_elapsed_ms",
+    "batch_mode", "threads_used", "transfer_buffer", "chunk_size",
 )
 
 
@@ -372,7 +446,7 @@ def _is_cancelled(context):
         return False
     try:
         return bool(context.isJobCancelled())
-    except Exception:
+    except _CATCHABLE:
         return False
 
 
@@ -396,7 +470,7 @@ def _warm_content(sidecar, content, size_bytes):
             if count <= 0:
                 break
             offset += count
-    except Exception:
+    except _CATCHABLE:
         return False
     return True
 
@@ -418,7 +492,7 @@ def _job_settings(settings):
         try:
             if settings is not None:
                 value = settings.getSetting(key)
-        except Exception:
+        except _CATCHABLE:
             value = None
         if value in (None, ""):
             value = os.environ.get(env_name, "")
@@ -428,7 +502,7 @@ def _job_settings(settings):
         read(SETTING_CONFIGURATION, "BLAKE3_CONFIGURATION", DEFAULT_CONFIGURATION))
     try:
         block = max(0, int(str(read(SETTING_TRIAL_BLOCK, "BLAKE3_TRIAL_BLOCK", "0"))))
-    except Exception:
+    except _CATCHABLE:
         block = 0
     verify = str(read(SETTING_VERIFICATION, "BLAKE3_VERIFICATION_PASSES", "true")
                  ).strip().lower() in ("1", "true", "yes", "on")
@@ -440,7 +514,7 @@ def _number(value):
         if value in (None, "", "N/A"):
             return None
         return float(value)
-    except Exception:
+    except _CATCHABLE:
         return None
 
 
@@ -463,83 +537,277 @@ def _run_cpu_mean(rows, cpu_key="cpu_utilization_percent", samples_key="cpu_samp
     return (total / count if count else None), count
 
 
+# (prefix, elapsed key, CPU key, CPU-samples key, peak-RSS key) per pass.
+_ALGORITHM_KEYS = (
+    ("optimized", "end_to_end_elapsed_ms", "cpu_utilization_percent",
+     "cpu_samples", "peak_rss_mb"),
+    ("baseline_blake3", "baseline_blake3_elapsed_ms",
+     "baseline_blake3_cpu_utilization_percent", "baseline_blake3_cpu_samples",
+     "baseline_blake3_peak_rss_mb"),
+    ("md5", "md5_elapsed_ms", "md5_cpu_utilization_percent", "md5_cpu_samples",
+     "md5_peak_rss_mb"),
+    ("sha256", "sha256_elapsed_ms", "sha256_cpu_utilization_percent",
+     "sha256_cpu_samples", "sha256_peak_rss_mb"),
+)
+
+
+def _new_algorithm_totals():
+    return {"files": 0, "bytes": 0, "ms": 0.0, "engine_ms": 0.0, "cpu_weighted": 0.0,
+            "cpu_samples": 0, "rss_max": None, "batch_files": 0}
+
+
+def _new_totals(source_id, name):
+    totals = {
+        "data_source_id": source_id, "data_source_name": name,
+        "ok": 0, "error": 0, "skipped": 0, "unreadable": 0,
+        "short_read_skips": 0, "digest_validation_errors": 0,
+        "categories": {}, "skip_reasons": {},
+        "buffer_checked": 0, "buffer_mismatches": 0,
+        "baseline_matches": 0, "baseline_mismatches": 0, "integrity_comparisons": 0,
+        "verified": 0, "matching": 0,
+        "reference_counts": {"md5": 0, "sha256": 0},
+        "autopsy": {"md5": {"available": 0, "matches": 0, "mismatches": 0},
+                    "sha256": {"available": 0, "matches": 0, "mismatches": 0}},
+        "physical_cores": 0,
+        # Files with an accepted evaluated digest (status ok, or flagged later
+        # by a verification mismatch): the basis of the trials-CSV figures.
+        "digest": _new_algorithm_totals(),
+        "algorithms": {},
+    }
+    for prefix, _elapsed, _cpu, _samples, _rss in _ALGORITHM_KEYS:
+        totals["algorithms"][prefix] = _new_algorithm_totals()
+    return totals
+
+
+def _add_algorithm(algorithm, row, size, elapsed_key, cpu_key, samples_key, rss_key):
+    algorithm["files"] += 1
+    algorithm["bytes"] += size
+    algorithm["ms"] += _number(row.get(elapsed_key)) or 0.0
+    if elapsed_key == "end_to_end_elapsed_ms":
+        algorithm["engine_ms"] += _number(row.get("engine_elapsed_ms")) or 0.0
+    cpu = _number(row.get(cpu_key))
+    if cpu is not None:
+        samples = _number(row.get(samples_key))
+        samples = int(samples) if samples and samples > 0 else 1
+        algorithm["cpu_weighted"] += cpu * samples
+        algorithm["cpu_samples"] += samples
+    rss = _number(row.get(rss_key))
+    if rss is not None and (algorithm["rss_max"] is None or rss > algorithm["rss_max"]):
+        algorithm["rss_max"] = rss
+    if row.get("batch_mode"):
+        algorithm["batch_files"] += 1
+
+
+def _add_to_totals(stats, row):
+    """Update the running totals with one file row; caller holds _JOBS_LOCK.
+
+    Every figure in the report and the trials CSV is computed from these
+    totals, so they cover every file however many report rows are kept.
+    """
+    source_id = row.get("data_source_id")
+    all_totals = stats.setdefault("totals", {})
+    key = str(source_id)
+    totals = all_totals.get(key)
+    if totals is None:
+        totals = all_totals[key] = _new_totals(source_id, row.get("data_source_name", ""))
+    status = row.get("status")
+    size = int(row.get("size_bytes", 0) or 0)
+    error_text = str(row.get("error", "") or "")
+    if status == "ok":
+        totals["ok"] += 1
+        category = str(row.get("category", "Other"))
+        totals["categories"][category] = totals["categories"].get(category, 0) + 1
+        for name in ("md5", "sha256"):
+            if row.get(name):
+                totals["reference_counts"][name] += 1
+            if row.get("autopsy_" + name):
+                totals["autopsy"][name]["available"] += 1
+            state = row.get(name + "_matches_autopsy")
+            if state is True:
+                totals["autopsy"][name]["matches"] += 1
+            elif state is False:
+                totals["autopsy"][name]["mismatches"] += 1
+        if row.get("baseline_blake3_matches") is True:
+            totals["baseline_matches"] += 1
+        if row.get("baseline_blake3_status") == "ok":
+            totals["integrity_comparisons"] += 1
+        engine_chunk = _number(row.get("chunk_size"))
+        code = _normalize_configuration(row.get("configuration"))
+        if CONFIGURATIONS[code]["adaptive_buffer"]:
+            expected_chunk = _adaptive_buffer(size)
+        else:
+            expected_chunk = _number(row.get("transfer_buffer"))
+        if engine_chunk is not None and expected_chunk is not None:
+            totals["buffer_checked"] += 1
+            if int(engine_chunk) != int(expected_chunk):
+                totals["buffer_mismatches"] += 1
+    elif status == "skipped":
+        totals["skipped"] += 1
+        reason = str(row.get("reason", "OTHER"))
+        totals["skip_reasons"][reason] = totals["skip_reasons"].get(reason, 0) + 1
+        if "fewer bytes" in reason:
+            totals["short_read_skips"] += 1
+    else:
+        totals["error"] += 1
+        if error_text == "byte-count/digest validation failed":
+            totals["digest_validation_errors"] += 1
+    if error_text.startswith(UNREADABLE_PREFIXES):
+        totals["unreadable"] += 1
+    if row.get("baseline_blake3_status") == "ok" and row.get("baseline_blake3_matches") is False:
+        totals["baseline_mismatches"] += 1
+    totals["physical_cores"] = max(
+        totals["physical_cores"], int(_number(row.get("physical_cores")) or 0))
+    if row.get("digest"):
+        _add_algorithm(totals["digest"], row, size, *_ALGORITHM_KEYS[0][1:])
+        if row.get("baseline_blake3_status") == "ok":
+            totals["verified"] += 1
+            if row.get("baseline_blake3_matches") is True:
+                totals["matching"] += 1
+    for prefix, elapsed_key, cpu_key, samples_key, rss_key in _ALGORITHM_KEYS:
+        if prefix == "optimized":
+            included = status == "ok"
+        else:
+            included = row.get(prefix + "_status") == "ok"
+        if included:
+            _add_algorithm(totals["algorithms"][prefix], row, size,
+                           elapsed_key, cpu_key, samples_key, rss_key)
+
+
+try:
+    _NUMBER_TYPES = (int, long, float)  # noqa: F821 (Jython 2.7 has long)
+except NameError:
+    _NUMBER_TYPES = (int, float)
+
+
+def _merge_totals(all_totals):
+    """One totals dict for every data source of the job (report view)."""
+    merged = _new_totals(None, "")
+
+    def merge(target, source):
+        for key, value in source.items():
+            if key in ("data_source_id", "data_source_name"):
+                continue
+            if isinstance(value, dict):
+                target.setdefault(key, {})
+                merge(target[key], value)
+            elif key == "rss_max":
+                if value is not None and (target.get(key) is None or value > target[key]):
+                    target[key] = value
+            elif key == "physical_cores":
+                target[key] = max(target.get(key) or 0, value or 0)
+            elif isinstance(value, _NUMBER_TYPES):
+                target[key] = (target.get(key) or 0) + value
+    for totals in (all_totals or {}).values():
+        merge(merged, totals)
+    return merged
+
+
+def _algorithm_view(algorithm):
+    """Totals of one pass in the shape the report's speed table expects."""
+    ms = float(algorithm.get("ms") or 0.0)
+    nbytes = int(algorithm.get("bytes") or 0)
+    samples = int(algorithm.get("cpu_samples") or 0)
+    return {
+        "file_count": int(algorithm.get("files") or 0),
+        "includes_evidence": False,
+        "bytes": nbytes,
+        "elapsed_ms": ms,
+        "throughput_mb_s": ((nbytes / 1048576.0) / (ms / 1000.0)) if ms > 0 else 0.0,
+        "average_cpu": (algorithm.get("cpu_weighted", 0.0) / samples) if samples else None,
+        "cpu_samples": samples,
+        "peak_rss": algorithm.get("rss_max"),
+        "batch_files": int(algorithm.get("batch_files") or 0),
+    }
+
+
 def _run_summaries(stats, readable_counter):
     """Per-data-source run results for the trials CSV and the report.
 
+    Computed from the running totals (every file) and the evidence-source row.
     ``readable_counter(data_source_id)`` returns the number of readable files
     of that data source in the case database (Eq. 14 denominator).
     """
     rows = stats.get("rows", [])
     code = _normalize_configuration(stats.get("configuration"))
     blake3_run = CONFIGURATIONS[code]["algorithm"] == "BLAKE3"
-    sources = []
+    all_totals = stats.get("totals", {}) or {}
+    evidence_by_source = {}
     for row in rows:
-        if row.get("data_source_id") not in sources:
-            sources.append(row.get("data_source_id"))
+        if row.get("source_kind") == "Evidence source":
+            evidence_by_source[str(row.get("data_source_id"))] = row
+    keys = list(all_totals.keys())
+    for key in evidence_by_source:
+        if key not in keys:
+            keys.append(key)
     summaries = []
-    for source_id in sources:
-        source_rows = [r for r in rows if r.get("data_source_id") == source_id]
-        files = [r for r in source_rows if r.get("source_kind") == "File"]
-        # Files hashed by the evaluated configuration (a digest was accepted).
-        hashed = [r for r in files if r.get("digest")]
-        evidence_rows = [r for r in source_rows if r.get("source_kind") == "Evidence source"]
-        evidence = evidence_rows[-1] if evidence_rows else {}
-        file_ms = sum([_number(r.get("end_to_end_elapsed_ms")) or 0.0 for r in hashed])
-        engine_ms = sum([_number(r.get("engine_elapsed_ms")) or 0.0 for r in hashed])
-        file_bytes = sum([int(r.get("size_bytes", 0) or 0) for r in hashed])
-        cpu_mean, cpu_samples = _run_cpu_mean(hashed)
-        rss = [v for v in [_number(r.get("peak_rss_mb")) for r in hashed] if v is not None]
-        verified = [r for r in hashed if r.get("baseline_blake3_status") == "ok"]
-        matching = [r for r in verified if r.get("baseline_blake3_matches") is True]
+    for key in keys:
+        evidence = evidence_by_source.get(key, {})
+        totals = all_totals.get(key) or _new_totals(evidence.get("data_source_id"), "")
+        source_id = totals.get("data_source_id")
+        if source_id is None:
+            source_id = evidence.get("data_source_id")
+        digest = _algorithm_view(totals["digest"])
         readable = None
         try:
             readable = readable_counter(source_id) if source_id is not None else None
-        except Exception:
+        except _CATCHABLE:
             readable = None
         evidence_cpu, _evidence_samples = _run_cpu_mean([evidence]) if evidence else (None, 0)
-        summaries.append({
+        evidence_ok = evidence.get("status") == "ok"
+        unreadable = totals["unreadable"] + (
+            1 if str(evidence.get("error", "")).startswith(UNREADABLE_PREFIXES) else 0)
+        summary = {
             "data_source_id": source_id,
-            "data_source": (source_rows[0].get("data_source_name") or evidence.get("name")
-                            or str(source_id)),
+            "data_source": (totals.get("data_source_name") or evidence.get("data_source_name")
+                            or evidence.get("name") or str(source_id)),
             "data_source_size_bytes": evidence.get("size_bytes", ""),
             "configuration": code,
             "configuration_label": CONFIGURATIONS[code]["label"],
             "trial_block": stats.get("trial_block", 0),
             "ingest_threads": stats.get("ingest_threads", ""),
             "verification_passes": bool(stats.get("verification_passes")),
-            "files_hashed": len(hashed),
-            "files_error": len([r for r in files if r.get("status") == "error"]),
-            "files_skipped": len([r for r in files if r.get("status") == "skipped"]),
+            "files_hashed": digest["file_count"],
+            "files_error": totals["error"],
+            "files_skipped": totals["skipped"],
             "readable_files": readable if readable is not None else "",
-            "completeness_percent": (100.0 * len(hashed) / readable) if readable else "",
+            "completeness_percent": (100.0 * digest["file_count"] / readable) if readable else "",
             "digest_agreement_percent": (
-                100.0 * len(matching) / len(verified) if (blake3_run and verified) else ""),
-            "bytes_hashed": file_bytes,
-            "file_hashing_ms": round(file_ms, 3),
-            "file_engine_ms": round(engine_ms, 3),
-            "throughput_mib_s": (
-                round((file_bytes / 1048576.0) / (file_ms / 1000.0), 3) if file_ms > 0 else ""),
-            "cpu_mean_percent": round(cpu_mean, 3) if cpu_mean is not None else "",
-            "cpu_samples": cpu_samples,
-            "peak_rss_mib": max(rss) if rss else "",
+                100.0 * totals["matching"] / totals["verified"]
+                if (blake3_run and totals["verified"]) else ""),
+            "bytes_hashed": digest["bytes"],
+            "file_hashing_ms": round(digest["elapsed_ms"], 3),
+            "file_engine_ms": round(totals["digest"].get("engine_ms", 0.0), 3),
+            "throughput_mib_s": (round(digest["throughput_mb_s"], 3)
+                                 if digest["elapsed_ms"] > 0 else ""),
+            "cpu_mean_percent": (round(digest["average_cpu"], 3)
+                                 if digest["average_cpu"] is not None else ""),
+            "cpu_samples": digest["cpu_samples"],
+            "peak_rss_mib": digest["peak_rss"] if digest["peak_rss"] is not None else "",
             "evidence_status": evidence.get("status", "not run"),
-            "evidence_ms": (evidence.get("end_to_end_elapsed_ms", "")
-                            if evidence.get("status") == "ok" else ""),
-            "evidence_throughput_mib_s": (evidence.get("throughput_mb_s", "")
-                                          if evidence.get("status") == "ok" else ""),
+            "evidence_ms": evidence.get("end_to_end_elapsed_ms", "") if evidence_ok else "",
+            "evidence_throughput_mib_s": evidence.get("throughput_mb_s", "") if evidence_ok else "",
             "evidence_cpu_percent": round(evidence_cpu, 3) if evidence_cpu is not None else "",
             "evidence_peak_rss_mib": evidence.get("peak_rss_mb", ""),
-            "physical_cores": max([int(_number(r.get("physical_cores")) or 0)
-                                   for r in source_rows] or [0]) or "",
+            "physical_cores": max(totals["physical_cores"],
+                                  int(_number(evidence.get("physical_cores")) or 0)) or "",
             "module_version": MODULE_VERSION,
             "engine_sha256": stats.get("engine_sha256", ""),
-                        "buffer_tiers": _buffer_tiers_csv_value(),
+            "buffer_tiers": _buffer_tiers_csv_value(),
             "engine_restarts": stats.get("engine_restarts", 0),
             "batch_fallbacks": stats.get("batch_fallbacks", 0),
-            "unreadable_items": len([
-                r for r in source_rows
-                if str(r.get("error", "")).startswith(UNREADABLE_PREFIXES)]),
-        })
+            "unreadable_items": unreadable,
+            "verified_files": totals["algorithms"]["baseline_blake3"]["files"],
+            "artifacts_posted": stats.get("artifacts_posted", 0) if POST_ARTIFACTS else "off",
+        }
+        for prefix in ("baseline_blake3", "md5", "sha256"):
+            view = _algorithm_view(totals["algorithms"][prefix])
+            summary[prefix + "_ms"] = round(view["elapsed_ms"], 3) if view["file_count"] else ""
+            summary[prefix + "_mib_s"] = (round(view["throughput_mb_s"], 3)
+                                          if view["elapsed_ms"] > 0 else "")
+            summary["evidence_" + prefix + "_ms"] = (
+                evidence.get(prefix + "_elapsed_ms", "")
+                if evidence.get(prefix + "_status") == "ok" else "")
+        summaries.append(summary)
     return summaries
 
 
@@ -559,7 +827,7 @@ def _trials_csv_path():
         return TRIALS_CSV
     try:
         home = str(System.getProperty("user.home"))
-    except Exception:
+    except _CATCHABLE:
         home = os.path.expanduser("~")
     return os.path.join(home, "BLAKE3_Trials", "autopsy_trials.csv")
 
@@ -656,7 +924,55 @@ def _instance_started(job_id):
         _job(job_id)["active_instances"] += 1
 
 
+def _is_problem_row(row):
+    return bool(
+        row.get("status") == "error"
+        or str(row.get("error", "") or "").startswith(UNREADABLE_PREFIXES)
+        or (row.get("baseline_blake3_status") == "ok"
+            and row.get("baseline_blake3_matches") is False))
+
+
+# Full per-file list CSV spools by job id: path, handle, writer, count.
+_FILE_LISTS = {}
+
+
+def _file_list_append(job_id, row):
+    """Write one row to the job's file list CSV; caller holds _JOBS_LOCK."""
+    if not FILE_LIST_CSV:
+        return
+    spool = _FILE_LISTS.get(job_id)
+    if spool is None:
+        path = os.path.join(_spool_directory(), "blake3_file_list_job%s_%d.csv" % (
+            job_id, int(time.time() * 1000)))
+        handle = open(path, "wb")
+        writer = csv.writer(handle)
+        writer.writerow(list(FILE_LIST_COLUMNS))
+        spool = {"path": path, "handle": handle, "writer": writer, "count": 0}
+        _FILE_LISTS[job_id] = spool
+    spool["writer"].writerow([_csv_value(row.get(column, "")) for column in FILE_LIST_COLUMNS])
+    spool["count"] += 1
+
+
+def _finish_file_list(job_id, report_dir, stem):
+    """Close the file list and move it next to the report; returns its path."""
+    with _JOBS_LOCK:
+        spool = _FILE_LISTS.pop(job_id, None)
+        if spool is None:
+            return ""
+        try:
+            spool["handle"].close()
+        except _CATCHABLE:
+            pass
+    target = os.path.join(report_dir, stem + "_files.csv")
+    try:
+        shutil.move(spool["path"], target)
+        return target
+    except _CATCHABLE:
+        return spool["path"]
+
+
 def _record(job_id, row):
+    message = None
     with _JOBS_LOCK:
         stats = _job(job_id)
         if row.get("status") == "ok":
@@ -667,10 +983,48 @@ def _record(job_id, row):
             stats["skipped"] += 1
         else:
             stats["errors"] += 1
-        if len(stats["rows"]) < MAX_REPORT_ROWS:
+        try:
+            _file_list_append(job_id, row)
+        except _CATCHABLE as exc:
+            stats.setdefault("file_list_errors", []).append(str(exc))
+        if row.get("source_kind") == "File":
+            _add_to_totals(stats, row)
+            kept = stats.setdefault("rows_kept", {"sample": 0, "problem": 0})
+            if _is_problem_row(row):
+                keep = kept["problem"] < REPORT_PROBLEM_ROWS
+                if keep:
+                    kept["problem"] += 1
+            elif row.get("status") == "ok":
+                keep = kept["sample"] < REPORT_SAMPLE_ROWS
+                if keep:
+                    kept["sample"] += 1
+            else:
+                # Folder entries and other items with no content to hash: in
+                # the totals and the file list CSV, not in the HTML table.
+                keep = False
+        else:
+            # The evidence-source result is always kept, whatever the limit.
+            keep = True
+        if keep:
             stats["rows"].append(row)
         else:
             stats["rows_omitted"] += 1
+        now = time.time()
+        last = stats.setdefault("last_progress_post", now)
+        if PROGRESS_INTERVAL_S and now - last >= PROGRESS_INTERVAL_S:
+            stats["last_progress_post"] = now
+            message = (
+                "BLAKE3 still working: %d hashed, %d skipped, %d errors so far "
+                "(%s of file data hashed). Verification passes run after each group "
+                "of up to %d files per ingest thread." % (
+                    stats["hashed"], stats["skipped"], stats["errors"],
+                    _format_bytes(stats["bytes"]), PENDING_CHUNK_FILES))
+    if message:
+        try:
+            IngestServices.getInstance().postMessage(IngestMessage.createMessage(
+                IngestMessage.MessageType.INFO, MODULE_NAME, message))
+        except _CATCHABLE:
+            pass
 
 
 def _claim_comparison_sample(job_id, category, size_bytes):
@@ -742,7 +1096,7 @@ class _BLAKE3ReportListener(PropertyChangeListener):
                         or event_source.getId() != self.data_source_id
                     ):
                         return
-                except Exception:
+                except _CATCHABLE:
                     return
                 # This event also represents cancellation. Import may still
                 # be running in that case, so artifact writes are unsafe.
@@ -762,7 +1116,7 @@ class _BLAKE3ReportListener(PropertyChangeListener):
             worker = threading.Thread(target=self._finalize)
             worker.daemon = True
             worker.start()
-        except Exception as exc:
+        except _CATCHABLE as exc:
             try:
                 IngestServices.getInstance().postMessage(
                     IngestMessage.createMessage(
@@ -771,7 +1125,7 @@ class _BLAKE3ReportListener(PropertyChangeListener):
                         "BLAKE3 report completion listener failed: " + str(exc),
                     )
                 )
-            except Exception:
+            except _CATCHABLE:
                 pass
 
     def _finalize(self):
@@ -793,7 +1147,7 @@ class _BLAKE3ReportListener(PropertyChangeListener):
         finally:
             try:
                 IngestManager.getInstance().removeIngestJobEventListener(self)
-            except Exception:
+            except _CATCHABLE:
                 pass
             with _JOBS_LOCK:
                 _REPORT_LISTENERS.pop((self.job_id, self.data_source_id), None)
@@ -836,7 +1190,7 @@ def _valid_digest(value, expected_length=64):
     try:
         int(str(value), 16)
         return True
-    except Exception:
+    except _CATCHABLE:
         return False
 
 
@@ -937,12 +1291,42 @@ class _Sidecar(object):
             try:
                 if self._busy and time.time() - self._last_activity > STALL_TIMEOUT_S:
                     self._stalled = True
-                    process = self.process
-                    if process is not None:
-                        process.destroy()
+                    self._kill_tree(self.process)
                     self._touch()
-            except Exception:
+            except _CATCHABLE:
                 pass
+
+    def _kill_tree(self, process):
+        """Kill the engine and every process it started.
+
+        optimized_blake3_hasher.exe is a PyInstaller one-file build: the process
+        Java starts is a launcher that runs the real engine as a child process,
+        and the child inherits the data stream. Killing only the launcher leaves
+        the child holding the pipes, so a blocked readLine() never returns and the
+        orphaned engine keeps running. The descendants are listed (Java 9+
+        ProcessHandle) before the launcher dies, because afterwards they are no
+        longer its descendants.
+        """
+        if process is None:
+            return
+        children = []
+        try:
+            children = list(process.descendants().toArray())
+        except _CATCHABLE:
+            children = []
+        for child in children:
+            try:
+                child.destroyForcibly()
+            except _CATCHABLE:
+                pass
+        try:
+            kill = getattr(process, "destroyForcibly", None)
+            if kill is not None:
+                kill()
+            else:
+                process.destroy()
+        except _CATCHABLE:
+            pass
 
     def _start(self):
         command = [self.path, "--server"]
@@ -956,7 +1340,7 @@ class _Sidecar(object):
             log_path = os.path.join(str(System.getProperty("java.io.tmpdir")),
                                     "blake3_engine_stderr.log")
             builder.redirectError(ProcessBuilder.Redirect.appendTo(JFile(log_path)))
-        except Exception:
+        except _CATCHABLE:
             builder.redirectErrorStream(False)
         self.process = builder.start()
         self.output = self.process.getOutputStream()
@@ -973,26 +1357,18 @@ class _Sidecar(object):
         process, self.process = self.process, None
         output, self.output = self.output, None
         reader, self.input = self.input, None
-        if process is not None:
-            try:
-                kill = getattr(process, "destroyForcibly", None)
-                if kill is not None:
-                    kill()
-                else:
-                    process.destroy()
-            except Exception:
-                pass
+        self._kill_tree(process)
         for stream in (output, reader):
             if stream is not None:
                 try:
                     stream.close()
-                except Exception:
+                except _CATCHABLE:
                     pass
 
     def alive(self):
         try:
             return self.process is not None and self.process.isAlive()
-        except Exception:
+        except _CATCHABLE:
             return False
 
     def _restart_and_validate(self):
@@ -1009,7 +1385,7 @@ class _Sidecar(object):
             if (error or result is None or result.get("status") != "ok"
                     or digest != KNOWN_EMPTY):
                 raise IOError(error or "restart self-test failed")
-        except Exception:
+        except _CATCHABLE:
             self._stop()
             self._restart_failures += 1
             if self._restart_failures >= MAX_RESTART_FAILURES:
@@ -1029,7 +1405,7 @@ class _Sidecar(object):
         try:
             self._restart_and_validate()
             return None
-        except Exception as exc:
+        except _CATCHABLE as exc:
             return "ENGINE_RESTART_FAILED: " + str(exc)
 
     def _failed_request(self, offset, message, recover):
@@ -1042,7 +1418,7 @@ class _Sidecar(object):
             try:
                 self._restart_and_validate()
                 detail += "; ENGINE_RESTARTED_AND_SELF_TESTED"
-            except Exception as exc:
+            except _CATCHABLE as exc:
                 detail += "; ENGINE_RESTART_FAILED: " + str(exc)
         else:
             self._stop()
@@ -1056,21 +1432,21 @@ class _Sidecar(object):
                 self.output.write(data)
             else:
                 self.output.write(data, start, count)
-        except Exception as exc:
+        except _CATCHABLE as exc:
             raise _PipeError(str(exc))
         self._touch()
 
     def _flush(self):
         try:
             self.output.flush()
-        except Exception as exc:
+        except _CATCHABLE as exc:
             raise _PipeError(str(exc))
         self._touch()
 
     def _read_line(self):
         try:
             line = self.input.readLine()
-        except Exception as exc:
+        except _CATCHABLE as exc:
             raise _PipeError(str(exc))
         self._touch()
         return line
@@ -1096,7 +1472,7 @@ class _Sidecar(object):
             requested = min(chunk_size, size_bytes - offset)
             try:
                 count = content.read(buffer, offset, requested)
-            except Exception as exc:
+            except _CATCHABLE as exc:
                 raise _ReadFailure(
                     offset, "AUTOPSY_READ_ERROR at byte %d: %s" % (offset, exc))
             if count <= 0:
@@ -1137,7 +1513,7 @@ class _Sidecar(object):
                     full.put(("data", buffer, count))
                     offset += count
                 full.put(("end", None, 0))
-            except Exception as exc:
+            except _CATCHABLE as exc:
                 full.put(("error", str(exc), 0))
 
         worker = threading.Thread(target=reader, name="blake3-read-ahead")
@@ -1227,6 +1603,10 @@ class _Sidecar(object):
             except _PipeError as exc:
                 return self._failed_request(
                     offset, read_error or ("ENGINE_STREAM_IO_ERROR: " + str(exc)), _recover)
+            except _CATCHABLE as exc:
+                # Anything unexpected after the header was written leaves the
+                # stream out of step: restart the engine rather than continue.
+                return self._failed_request(offset, "UNEXPECTED_ERROR: " + str(exc), _recover)
         finally:
             self._busy = False
         if not line:
@@ -1235,7 +1615,7 @@ class _Sidecar(object):
             return offset, None, read_error
         try:
             return offset, json.loads(str(line)), None
-        except Exception:
+        except _CATCHABLE:
             return self._failed_request(offset, "INVALID_ENGINE_RESPONSE", _recover)
 
     def hash_batch(self, items, context=None, _recover=True, adaptive_transfer=True):
@@ -1290,12 +1670,14 @@ class _Sidecar(object):
                         raise _PipeError("NO_ENGINE_RESPONSE")
                     try:
                         received[index] = json.loads(str(line))
-                    except Exception:
+                    except _CATCHABLE:
                         raise _PipeError("INVALID_ENGINE_RESPONSE")
             except _Cancelled:
                 failure = "CANCELLED"
             except _PipeError as exc:
                 failure = "ENGINE_STREAM_IO_ERROR: " + str(exc)
+            except _CATCHABLE as exc:
+                failure = "UNEXPECTED_ERROR: " + str(exc)
         finally:
             self._busy = False
 
@@ -1349,7 +1731,7 @@ class _Sidecar(object):
                 context=None,
                 _recover=False,
             )
-        except Exception as exc:
+        except _CATCHABLE as exc:
             return False, "batch protocol probe raised an exception: " + str(exc)
         if len(results) != 1:
             return False, (
@@ -1367,7 +1749,7 @@ class _Sidecar(object):
             )
         try:
             self._restart_and_validate()
-        except Exception as exc:
+        except _CATCHABLE as exc:
             return False, "sidecar restart after batch probe failed: " + str(exc)
         return True, "batch protocol probe passed"
 
@@ -1410,7 +1792,7 @@ def _baseline_hashes(file_obj):
             value = getattr(file_obj, method_name)()
             if value:
                 result[name] = str(value)
-        except Exception:
+        except _CATCHABLE:
             pass
     return result
 
@@ -1432,7 +1814,7 @@ def _refresh_autopsy_hash_checks(rows):
     """Refresh stored-hash comparisons when the completion report is built."""
     try:
         sleuthkit_case = Case.getCurrentCase().getSleuthkitCase()
-    except Exception:
+    except _CATCHABLE:
         return
     for row in rows:
         if row.get("source_kind") != "File" or not row.get("object_id"):
@@ -1441,7 +1823,7 @@ def _refresh_autopsy_hash_checks(rows):
             file_obj = sleuthkit_case.getAbstractFileById(int(row["object_id"]))
             if file_obj is not None:
                 _attach_autopsy_hash_checks(row, file_obj)
-        except Exception:
+        except _CATCHABLE:
             pass
 
 
@@ -1538,7 +1920,7 @@ def _get_artifact_type(blackboard):
         return blackboard.getOrAddArtifactType(
             "BLAKE3_HASH_RESULT_V4", "BLAKE3 Hash (Optimized)"
         )
-    except Exception:
+    except _CATCHABLE:
         return blackboard.getArtifactType("BLAKE3_HASH_RESULT_V4")
 
 
@@ -1549,35 +1931,88 @@ def _attribute(blackboard, name, display, value):
             BlackboardAttribute.TSK_BLACKBOARD_ATTRIBUTE_VALUE_TYPE.STRING,
             display,
         )
-    except Exception:
+    except _CATCHABLE:
         attribute_type = blackboard.getAttributeType(name)
     return BlackboardAttribute(attribute_type, MODULE_NAME, str(value))
 
 
-def _post_artifact(blackboard, content, row):
-    artifact_type = _get_artifact_type(blackboard)
+ARTIFACT_FIELDS = (
+    ("BLAKE3_V4_DIGEST", "BLAKE3 Hash Digest"),
+    ("BLAKE3_V4_SIZE", "File Size"),
+    ("BLAKE3_V4_E2E_MS", "End-to-End Time"),
+    ("BLAKE3_V4_ENGINE_MS", "Engine Time"),
+    ("BLAKE3_V4_MBPS", "End-to-End Throughput"),
+    ("BLAKE3_V4_CPU", "Engine CPU Utilization"),
+    ("BLAKE3_V4_RSS", "Engine Peak Memory"),
+    ("BLAKE3_V4_SIMD", "SIMD Dispatch"),
+    ("BLAKE3_V4_THREADS", "Native BLAKE3 Threads"),
+    ("BLAKE3_V5_CONFIG", "Configuration"),
+    ("BLAKE3_V4_IO", "Engine I/O Strategy"),
+    ("BLAKE3_V4_CATEGORY", "Evidence Category"),
+)
+
+
+def _artifact_values(row):
+    """The attribute values of one BLAKE3 artifact, in ARTIFACT_FIELDS order."""
     cpu_value = row.get("cpu_utilization_percent", "N/A")
     rss_value = row.get("peak_rss_mb", "N/A")
-    values = [
-        ("BLAKE3_V4_DIGEST", "BLAKE3 Hash Digest", row.get("digest", "")),
-        ("BLAKE3_V4_SIZE", "File Size", _format_bytes(row.get("size_bytes", 0))),
-        ("BLAKE3_V4_E2E_MS", "End-to-End Time", _format_ms(row.get("end_to_end_elapsed_ms", ""))),
-        ("BLAKE3_V4_ENGINE_MS", "Engine Time", _format_ms(row.get("engine_elapsed_ms", ""))),
-        ("BLAKE3_V4_MBPS", "End-to-End Throughput", _format_rate(row.get("throughput_mb_s", ""))),
-        ("BLAKE3_V4_CPU", "Engine CPU Utilization", _format_percent(cpu_value) if str(cpu_value) not in ("N/A", "", "None") else "N/A"),
-        ("BLAKE3_V4_RSS", "Engine Peak Memory", _format_mib(rss_value) if str(rss_value) not in ("N/A", "", "None") else "N/A"),
-        ("BLAKE3_V4_SIMD", "SIMD Dispatch", row.get("simd_tier", "")),
-        ("BLAKE3_V4_THREADS", "Native BLAKE3 Threads", row.get("threads_used", "")),
-        ("BLAKE3_V5_CONFIG", "Configuration", row.get("configuration_label", "")),
-        ("BLAKE3_V4_IO", "Engine I/O Strategy", row.get("io_strategy", "streamed IPC")),
-        ("BLAKE3_V4_CATEGORY", "Evidence Category", row.get("category", "Other")),
+    return [
+        str(row.get("digest", "")),
+        _format_bytes(row.get("size_bytes", 0)),
+        _format_ms(row.get("end_to_end_elapsed_ms", "")),
+        _format_ms(row.get("engine_elapsed_ms", "")),
+        _format_rate(row.get("throughput_mb_s", "")),
+        _format_percent(cpu_value) if str(cpu_value) not in ("N/A", "", "None") else "N/A",
+        _format_mib(rss_value) if str(rss_value) not in ("N/A", "", "None") else "N/A",
+        str(row.get("simd_tier", "")),
+        str(row.get("threads_used", "")),
+        str(row.get("configuration_label", "")),
+        str(row.get("io_strategy", "streamed IPC")),
+        str(row.get("category", "Other")),
     ]
+
+
+def _post_artifact(blackboard, content, values):
+    artifact_type = _get_artifact_type(blackboard)
     attributes = ArrayList()
-    for name, display, value in values:
+    for (name, display), value in zip(ARTIFACT_FIELDS, values):
         attributes.add(_attribute(blackboard, name, display, value))
     artifact = content.newArtifact(artifact_type.getTypeID())
     artifact.addAttributes(attributes)
     blackboard.postArtifact(artifact, MODULE_NAME)
+
+
+# Artifact spool files by (job_id, data_source_id): open handle and path.
+# A 512 GB image can hold millions of files; keeping a file object and a result
+# row per file in memory until the analysis completes exhausted the Java heap.
+# File artifacts therefore wait on disk as one line each (object id + the
+# twelve attribute values) and the file is looked up again by id when posting.
+_ARTIFACT_SPOOLS = {}
+
+
+def _spool_directory():
+    try:
+        folder = str(Case.getCurrentCase().getTempDirectory())
+        if folder:
+            if not os.path.isdir(folder):
+                os.makedirs(folder)
+            return folder
+    except _CATCHABLE:
+        pass
+    return str(System.getProperty("java.io.tmpdir"))
+
+
+def _spool_append(job_id, data_source_id, object_id, values):
+    """Append one artifact line; caller holds _JOBS_LOCK."""
+    key = (job_id, data_source_id)
+    spool = _ARTIFACT_SPOOLS.get(key)
+    if spool is None:
+        path = os.path.join(_spool_directory(), "blake3_artifacts_job%s_ds%s_%d.jsonl" % (
+            job_id, data_source_id, int(time.time() * 1000)))
+        spool = {"path": path, "handle": open(path, "w"), "count": 0}
+        _ARTIFACT_SPOOLS[key] = spool
+    spool["handle"].write(json.dumps([int(object_id), values]) + "\n")
+    spool["count"] += 1
 
 
 def _queue_artifact(job_id, data_source_id, blackboard, content, row):
@@ -1585,12 +2020,27 @@ def _queue_artifact(job_id, data_source_id, blackboard, content, row):
 
     In Autopsy 4.22.1, newArtifact during streaming image import can deadlock
     the case write lock against the has-children cache lock. Only the matching
-    analysis-completed listener may drain this queue.
+    analysis-completed listener may drain this queue. File artifacts go to an
+    on-disk spool (bounded memory); the evidence-source artifact, one per data
+    source, stays in memory with its content object.
     """
+    if not POST_ARTIFACTS:
+        with _JOBS_LOCK:
+            stats = _job(job_id)
+            stats["artifacts_not_posted"] = stats.get("artifacts_not_posted", 0) + 1
+        return
+    values = _artifact_values(row)
+    object_id = row.get("object_id")
     with _JOBS_LOCK:
-        _job(job_id)["pending_artifacts"].append(
-            (data_source_id, blackboard, content, row)
-        )
+        stats = _job(job_id)
+        if row.get("source_kind") == "File" and object_id is not None:
+            try:
+                _spool_append(job_id, data_source_id, object_id, values)
+                stats["spooled_artifacts"] = stats.get("spooled_artifacts", 0) + 1
+                return
+            except _CATCHABLE as exc:
+                stats.setdefault("spool_errors", []).append(str(exc))
+        stats["pending_artifacts"].append((data_source_id, content, values))
 
 
 def _audit_stats(stats):
@@ -1608,15 +2058,54 @@ def _flush_artifacts(job_id, data_source_id):
                    if item[0] == data_source_id]
         stats["pending_artifacts"] = [item for item in stats["pending_artifacts"]
                                       if item[0] != data_source_id]
-    for unused_source_id, blackboard, content, row in pending:
+        spool = _ARTIFACT_SPOOLS.pop((job_id, data_source_id), None)
+        if spool is not None:
+            try:
+                spool["handle"].close()
+            except _CATCHABLE:
+                pass
+    sleuthkit_case = Case.getCurrentCase().getSleuthkitCase()
+    blackboard = sleuthkit_case.getBlackboard()
+
+    def post(content, values, object_id):
         try:
-            _post_artifact(blackboard, content, row)
+            _post_artifact(blackboard, content, values)
             with _JOBS_LOCK:
                 stats["artifacts_posted"] += 1
-        except Exception as exc:
-            error = {"object_id": row.get("object_id"), "error": str(exc)}
+        except _CATCHABLE as exc:
             with _JOBS_LOCK:
-                stats["artifact_errors"].append(error)
+                stats["artifact_errors"].append({"object_id": object_id, "error": str(exc)})
+
+    for unused_source_id, content, values in pending:
+        try:
+            object_id = content.getId()
+        except _CATCHABLE:
+            object_id = None
+        post(content, values, object_id)
+    if spool is not None:
+        handle = open(spool["path"], "r")
+        try:
+            for line in handle:
+                if not line.strip():
+                    continue
+                object_id = None
+                try:
+                    object_id, values = json.loads(line)
+                    content = sleuthkit_case.getAbstractFileById(int(object_id))
+                    if content is None:
+                        raise IOError("file id %s not found in the case database" % object_id)
+                except _CATCHABLE as exc:
+                    with _JOBS_LOCK:
+                        stats["artifact_errors"].append(
+                            {"object_id": object_id, "error": str(exc)})
+                    continue
+                post(content, values, object_id)
+        finally:
+            handle.close()
+        try:
+            os.remove(spool["path"])
+        except _CATCHABLE:
+            pass
     if stats["artifact_errors"]:
         IngestServices.getInstance().postMessage(IngestMessage.createMessage(
             IngestMessage.MessageType.WARNING,
@@ -1630,7 +2119,7 @@ def _flush_artifacts(job_id, data_source_id):
 def _safe_name(content):
     try:
         return str(content.getName())
-    except Exception:
+    except _CATCHABLE:
         return "unknown"
 
 
@@ -1669,7 +2158,7 @@ def _hash_one(
     }
     try:
         base["object_id"] = int(content.getId())
-    except Exception:
+    except _CATCHABLE:
         pass
     if bridge_error:
         if str(bridge_error).startswith(UNREADABLE_PREFIXES):
@@ -1907,7 +2396,7 @@ def _ingest_thread_count():
     try:
         from org.sleuthkit.autopsy.core import UserPreferences
         return int(UserPreferences.numberOfFileIngestThreads())
-    except Exception:
+    except _CATCHABLE:
         return ""
 
 
@@ -1920,7 +2409,7 @@ def _startup_module(module, context):
     module.data_source_id = context.getDataSource().getId()
     try:
         module.data_source_name = str(context.getDataSource().getName())
-    except Exception:
+    except _CATCHABLE:
         module.data_source_name = ""
     job_settings = _job_settings(getattr(module, "settings", None))
     module.code = job_settings["configuration"]
@@ -1931,7 +2420,7 @@ def _startup_module(module, context):
     module.engine_path = _engine_path()
     try:
         module.sidecar = _Sidecar(module.engine_path)
-    except Exception as exc:
+    except _CATCHABLE as exc:
         raise IngestModule.IngestModuleException(
             "Could not start optimized_blake3_hasher.exe (%s). Windows Smart App "
             "Control or antivirus software may be blocking it." % exc)
@@ -1983,6 +2472,9 @@ def _startup_module(module, context):
         stats["stream_buffer_cap"] = STREAM_BUFFER_CAP
         stats["stall_timeout_s"] = STALL_TIMEOUT_S
         stats["warmup_max_bytes"] = WARMUP_MAX_BYTES
+        stats["post_artifacts"] = bool(POST_ARTIFACTS)
+        stats["report_sample_rows"] = REPORT_SAMPLE_ROWS
+        stats["report_problem_rows"] = REPORT_PROBLEM_ROWS
         warn_tiers = bool(BUFFER_TIERS_ERROR) and not stats.get("buffer_tiers_warned")
         stats["buffer_tiers_warned"] = bool(stats.get("buffer_tiers_warned") or warn_tiers)
     if warn_tiers:
@@ -2004,7 +2496,7 @@ def _shutdown_module(module):
                     stats["engine_unavailable"] = True
         try:
             sidecar.close()
-        except Exception:
+        except _CATCHABLE:
             pass
     if getattr(module, "job_id", None) is not None:
         _instance_finished(module.job_id)
@@ -2021,15 +2513,17 @@ class BLAKE3FileIngestModule(FileIngestModule):
         self._batch_queue = []
         # Rows waiting for the verification passes that run after hashing.
         self._deferred = []
-        # Files queued by process() and hashed in shutDown(), so the evaluated
-        # pass and the verification passes run in the same phase of the job.
+        # Files queued by process(), hashed and verified in groups of
+        # PENDING_CHUNK_FILES (_process_group) so memory stays bounded.
         self._pending_files = []
+        self._groups_done = 0
 
     def startUp(self, context):
         _startup_module(self, context)
         self._batch_queue = []
         self._deferred = []
         self._pending_files = []
+        self._groups_done = 0
 
     def process(self, file_obj):
         try:
@@ -2063,12 +2557,14 @@ class BLAKE3FileIngestModule(FileIngestModule):
                 })
                 return IngestModule.ProcessResult.OK
 
-            # Hashed in shutDown() (_hash_pending_files), right before the
-            # verification passes, so every pass runs in the same phase of
-            # the ingest job and their times are comparable.
+            # Queued, then hashed in groups of PENDING_CHUNK_FILES: each group
+            # gets its evaluated pass and, straight after, its verification
+            # passes, so the passes stay comparable while memory stays bounded.
             self._pending_files.append(file_obj)
+            if len(self._pending_files) >= PENDING_CHUNK_FILES:
+                self._process_group(final=False)
 
-        except Exception as exc:
+        except _CATCHABLE as exc:
             _record_for(self, {
                 "status": "error",
                 "name": _safe_name(file_obj),
@@ -2143,7 +2639,7 @@ class BLAKE3FileIngestModule(FileIngestModule):
             }
             try:
                 base["object_id"] = int(file_obj.getId())
-            except Exception:
+            except _CATCHABLE:
                 pass
 
             if bridge_error:
@@ -2242,14 +2738,14 @@ class BLAKE3FileIngestModule(FileIngestModule):
                         if self.context is not None and self.context.isJobCancelled():
                             row.setdefault("verification_note", "verification cancelled")
                             continue
-                    except Exception:
+                    except _CATCHABLE:
                         pass
                     row.update(_verification_pass(
                         self.sidecar, file_obj, int(file_obj.getSize()),
                         self.context, prefix, profile))
             for row, _file_obj in self._deferred:
                 _apply_verification(row, self.code)
-        except Exception as exc:
+        except _CATCHABLE as exc:
             for row, _file_obj in self._deferred:
                 row.setdefault("verification_note", "verification failed: " + str(exc))
         finally:
@@ -2257,14 +2753,32 @@ class BLAKE3FileIngestModule(FileIngestModule):
             for row, file_obj in deferred:
                 self._finish_file_row(row, file_obj)
 
-    def _hash_pending_files(self):
-        """Evaluated pass over every queued file (Table 7/8 policy)."""
+    def _process_group(self, final):
+        """Evaluated pass, then verification passes, for the queued files.
+
+        Called whenever PENDING_CHUNK_FILES files are queued and once more from
+        shutDown() (final=True). Afterwards the group's file objects and result
+        rows are released (rows stay only in the report list, which is capped at
+        MAX_REPORT_ROWS).
+        """
+        self._hash_pending_files(final)
+        if self._deferred:
+            self._run_verification_passes()
+        self._groups_done += 1
+
+    def _hash_pending_files(self, final=True):
+        """Evaluated pass over the queued files (Table 7/8 policy).
+
+        A partly filled batch (fewer than BATCH_WINDOW small files) is sent only
+        when final is True; otherwise it carries over to the next group, so
+        every batch except the last one is full, as in Table 8.
+        """
         pending, self._pending_files = self._pending_files, []
         for file_obj in pending:
             try:
                 if self.context is not None and self.context.isJobCancelled():
                     break
-            except Exception:
+            except _CATCHABLE:
                 pass
             try:
                 size_bytes = int(file_obj.getSize())
@@ -2286,7 +2800,7 @@ class BLAKE3FileIngestModule(FileIngestModule):
                 if len(self._batch_queue) >= BATCH_WINDOW:
                     batch, self._batch_queue = self._batch_queue, []
                     self._flush_batch(batch)
-            except Exception as exc:
+            except _CATCHABLE as exc:
                 _record_for(self, {
                     "status": "error",
                     "name": _safe_name(file_obj),
@@ -2295,11 +2809,11 @@ class BLAKE3FileIngestModule(FileIngestModule):
                     "size_bytes": int(file_obj.getSize()),
                     "error": str(exc),
                 })
-        if self._batch_queue:
+        if self._batch_queue and final:
             batch, self._batch_queue = self._batch_queue, []
             try:
                 self._flush_batch(batch)
-            except Exception as exc:
+            except _CATCHABLE as exc:
                 for file_obj in batch:
                     _record_for(self, {
                         "status": "error",
@@ -2312,10 +2826,8 @@ class BLAKE3FileIngestModule(FileIngestModule):
 
     def shutDown(self):
         try:
-            # Evaluated pass, then the verification passes, back to back.
-            self._hash_pending_files()
-            if self._deferred:
-                self._run_verification_passes()
+            # Last group: evaluated pass, then the verification passes.
+            self._process_group(final=True)
         finally:
             _shutdown_module(self)
 
@@ -2334,7 +2846,7 @@ class BLAKE3DataSourceIngestModule(DataSourceIngestModule):
         try:
             try:
                 _register_report_listener(self.job_id, data_source)
-            except Exception as exc:
+            except _CATCHABLE as exc:
                 self.services.postMessage(IngestMessage.createMessage(
                     IngestMessage.MessageType.WARNING,
                     MODULE_NAME,
@@ -2342,7 +2854,7 @@ class BLAKE3DataSourceIngestModule(DataSourceIngestModule):
                 ))
             try:
                 progress_bar.switchToDeterminate(100)
-            except Exception:
+            except _CATCHABLE:
                 pass
 
             evidence_size = int(data_source.getSize())
@@ -2366,7 +2878,7 @@ class BLAKE3DataSourceIngestModule(DataSourceIngestModule):
                             if percent != last[0]:
                                 last[0] = percent
                                 progress_bar.progress(percent)
-                        except Exception:
+                        except _CATCHABLE:
                             pass
                 return progress
 
@@ -2441,7 +2953,7 @@ class BLAKE3DataSourceIngestModule(DataSourceIngestModule):
                 _queue_artifact(
                     self.job_id, self.data_source_id, self.blackboard, data_source, row
                 )
-        except Exception as exc:
+        except _CATCHABLE as exc:
             _record_for(self, {
                 "status": "error",
                 "name": _safe_name(data_source),
@@ -2485,6 +2997,7 @@ def _generate_report_minimal(job_id):
         stem = "BLAKE3_Forensic_Report_job_%s_%s" % (job_id, stamp)
         html_path = os.path.join(report_dir, stem + ".html")
         json_path = os.path.join(report_dir, stem + ".json")
+        stats["file_list_csv"] = _finish_file_list(job_id, report_dir, stem)
         total_mib = float(stats["bytes"]) / (1024.0 * 1024.0)
         total_seconds = float(stats["elapsed_ms"]) / 1000.0
         aggregate = total_mib / total_seconds if total_seconds > 0.0 else 0.0
@@ -2555,7 +3068,7 @@ The engine executable SHA-256 above supports reproducibility and chain-of-custod
             audit.close()
         try:
             case.addReport(JFile(html_path), MODULE_NAME, "BLAKE3 Forensic Hash Report")
-        except Exception:
+        except _CATCHABLE:
             pass
         IngestServices.getInstance().postMessage(IngestMessage.createMessage(
             IngestMessage.MessageType.INFO,
@@ -2563,16 +3076,16 @@ The engine executable SHA-256 above supports reproducibility and chain-of-custod
             "BLAKE3 HTML and JSON reports saved: " + html_path,
         ))
         return html_path
-    except Exception as exc:
+    except _CATCHABLE as exc:
         try:
             print("BLAKE3 minimal report generation failed:\n" + traceback.format_exc())
-        except Exception:
+        except _CATCHABLE:
             pass
         try:
             IngestServices.getInstance().postMessage(IngestMessage.createMessage(
                 IngestMessage.MessageType.ERROR, MODULE_NAME, "Report generation failed: " + str(exc)
             ))
-        except Exception:
+        except _CATCHABLE:
             pass
         return None
 
@@ -2580,7 +3093,7 @@ The engine executable SHA-256 above supports reproducibility and chain-of-custod
 def _format_bytes(byte_count):
     try:
         value = float(byte_count)
-    except Exception:
+    except _CATCHABLE:
         return "N/A"
     units = ["bytes", "KiB", "MiB", "GiB", "TiB"]
     unit = units[0]
@@ -2597,7 +3110,7 @@ def _format_bytes(byte_count):
 def _format_ms(milliseconds):
     try:
         value = float(milliseconds)
-    except Exception:
+    except _CATCHABLE:
         return "N/A"
     if value >= 1000.0:
         return "%.2f s" % (value / 1000.0)
@@ -2607,7 +3120,7 @@ def _format_ms(milliseconds):
 def _format_seconds(milliseconds):
     try:
         return "%.3f s" % (float(milliseconds) / 1000.0)
-    except Exception:
+    except _CATCHABLE:
         return "N/A"
 
 
@@ -2615,7 +3128,7 @@ def _format_rate(rate):
     """Adaptive throughput formatting (MiB/s, scaling up to GiB/s or TiB/s)."""
     try:
         value = float(rate)
-    except Exception:
+    except _CATCHABLE:
         return "N/A"
     if value >= 1024.0 * 1024.0:
         return "%.2f TiB/s" % (value / (1024.0 * 1024.0))
@@ -2629,7 +3142,7 @@ def _format_rate(rate):
 def _format_percent(value):
     try:
         return "%.2f %%" % float(value)
-    except Exception:
+    except _CATCHABLE:
         return "N/A"
 
 
@@ -2639,7 +3152,7 @@ def _format_mib(value_mib):
     instead of always showing a fixed 'MiB' unit."""
     try:
         value = float(value_mib)
-    except Exception:
+    except _CATCHABLE:
         return "N/A"
     if value < 0.0:
         return "N/A"
@@ -2665,7 +3178,7 @@ def _speedup_class(text):
 def _numeric(row, key):
     try:
         return float(row.get(key))
-    except Exception:
+    except _CATCHABLE:
         return None
 
 
@@ -2681,7 +3194,7 @@ def _format_speedup(comparison_ms, optimized_ms, comparison_label="Comparison"):
         if ratio > 1.0:
             return "Evaluated run %.2fx faster" % ratio
         return "%s %.2fx faster" % (comparison_label, 1.0 / ratio)
-    except Exception:
+    except _CATCHABLE:
         return "N/A"
 
 
@@ -2754,7 +3267,7 @@ def _algorithm_job_totals(file_rows, evidence, prefix):
                 if rss_value is not None:
                     rss_values.append(rss_value)
                 file_count += 1
-            except Exception:
+            except _CATCHABLE:
                 # Skip just this one malformed row; still total the rest.
                 continue
 
@@ -2782,7 +3295,7 @@ def _algorithm_job_totals(file_rows, evidence, prefix):
                 rows_ok + ([evidence] if evidence_ok else []), cpu_key, samples_key)[0],
             "peak_rss": max(rss_values) if rss_values else None,
         }
-    except Exception as exc:
+    except _CATCHABLE as exc:
         return _empty_algorithm_totals(exc)
 
 
@@ -2800,7 +3313,7 @@ def _local_timestamp():
     now = datetime.datetime.now()
     try:
         tz_name = time.tzname[time.localtime().tm_isdst > 0]
-    except Exception:
+    except _CATCHABLE:
         tz_name = ""
     stamp = now.strftime("%Y-%m-%d %H:%M:%S")
     return (stamp + " " + tz_name).strip()
@@ -2813,7 +3326,7 @@ def _local_file_stamp():
 def _safe_case_name():
     try:
         return str(Case.getCurrentCase().getName())
-    except Exception:
+    except _CATCHABLE:
         return "Unknown Case"
 
 
@@ -2821,7 +3334,7 @@ def _safe_examiner():
     try:
         value = Case.getCurrentCase().getExaminer()
         return str(value) if value else "Not set"
-    except Exception:
+    except _CATCHABLE:
         return "Not set"
 
 
@@ -2861,7 +3374,7 @@ def _show_report_popup(report_path):
                         "BLAKE3 Hash Report",
                         JOptionPane.INFORMATION_MESSAGE,
                     )
-        except Exception as exc:
+        except _CATCHABLE as exc:
             try:
                 IngestServices.getInstance().postMessage(
                     IngestMessage.createMessage(
@@ -2870,12 +3383,12 @@ def _show_report_popup(report_path):
                         "Could not display/open the report: " + str(exc),
                     )
                 )
-            except Exception:
+            except _CATCHABLE:
                 pass
 
     try:
         SwingUtilities.invokeLater(_show)
-    except Exception as exc:
+    except _CATCHABLE as exc:
         try:
             IngestServices.getInstance().postMessage(
                 IngestMessage.createMessage(
@@ -2884,7 +3397,7 @@ def _show_report_popup(report_path):
                     "Could not schedule the report dialog: " + str(exc),
                 )
             )
-        except Exception:
+        except _CATCHABLE:
             pass
 
 
@@ -2929,21 +3442,24 @@ def _generate_report(job_id):
             for summary in summaries:
                 summary["case"] = _safe_case_name()
             trials_csv = _append_trial_rows(summaries) if summaries else "no rows recorded"
-        except Exception as exc:
+        except _CATCHABLE as exc:
             trials_csv = "not written: " + str(exc)
         stats["run_summaries"] = summaries
         stats["trials_csv"] = trials_csv
         run = summaries[0] if summaries else {}
         evidence_rows = [row for row in rows if row.get("source_kind") == "Evidence source"]
         evidence = evidence_rows[-1] if evidence_rows else {}
+        # File rows kept for the HTML table (problems plus a sample). Every
+        # count and total below comes from the running totals, which cover
+        # every file of the job.
         file_rows = [row for row in rows if row.get("source_kind") == "File"]
-        successful_files = [row for row in file_rows if row.get("status") == "ok"]
+        totals = _merge_totals(stats.get("totals", {}))
         # Engine read buffer (chunk_size, reported by the engine) against the
         # module's transfer buffer: both come from the same tier table, so any
         # difference means the engine and module were configured differently.
-        buffer_checked = 0
-        buffer_mismatches = 0
-        for row in successful_files + ([evidence] if evidence.get("status") == "ok" else []):
+        buffer_checked = totals["buffer_checked"]
+        buffer_mismatches = totals["buffer_mismatches"]
+        for row in ([evidence] if evidence.get("status") == "ok" else []):
             engine_chunk = _number(row.get("chunk_size"))
             if configuration["adaptive_buffer"]:
                 expected_chunk = _adaptive_buffer(int(row.get("size_bytes", 0) or 0))
@@ -2962,64 +3478,23 @@ def _generate_report(job_id):
             "%s (engine read buffer)%s; engine buffers matched the tier table on %d of %d hashed items"
             % (_describe_buffer_tiers(), cap_text,
                buffer_checked - buffer_mismatches, buffer_checked))
-        error_files = [row for row in file_rows if row.get("status") == "error"]
-        skipped_files = [row for row in file_rows if row.get("status") == "skipped"]
-
-        file_bytes = sum([int(row.get("size_bytes", 0)) for row in successful_files])
-        file_elapsed_ms = sum([
-            _numeric(row, "end_to_end_elapsed_ms") or 0.0 for row in successful_files
-        ])
-        aggregate_rate = (
-            (float(file_bytes) / (1024.0 * 1024.0)) / (file_elapsed_ms / 1000.0)
-            if file_elapsed_ms > 0.0 else 0.0
-        )
+        optimized_totals = _algorithm_view(totals["algorithms"]["optimized"])
+        baseline_totals = _algorithm_view(totals["algorithms"]["baseline_blake3"])
+        sha256_totals = _algorithm_view(totals["algorithms"]["sha256"])
+        md5_totals = _algorithm_view(totals["algorithms"]["md5"])
+        file_bytes = optimized_totals["bytes"]
+        file_elapsed_ms = optimized_totals["elapsed_ms"]
+        aggregate_rate = optimized_totals["throughput_mb_s"]
 
         # Readable files and the complete evidence source are evaluated
         # separately (Section 1.5), so these totals cover files only; the
         # evidence source has its own section.
-        optimized_totals = _algorithm_job_totals(file_rows, {}, "optimized")
-        baseline_totals = _algorithm_job_totals(file_rows, {}, "baseline_blake3")
-        sha256_totals = _algorithm_job_totals(file_rows, {}, "sha256")
-        md5_totals = _algorithm_job_totals(file_rows, {}, "md5")
-
-        rss_values = [
-            value for value in [_numeric(row, "peak_rss_mb") for row in successful_files]
-            if value is not None
-        ]
-        average_cpu = _run_cpu_mean(successful_files)[0]  # Eq. 5
-        peak_rss = max(rss_values) if rss_values else None
-
-        reference_counts = {}
-        autopsy_check_counts = {}
-        for key in ("md5", "sha256"):
-            reference_counts[key] = len([
-                row for row in successful_files if row.get(key)
-            ])
-            available = len([
-                row for row in successful_files if row.get("autopsy_" + key)
-            ])
-            matches = len([
-                row for row in successful_files
-                if row.get(key + "_matches_autopsy") is True
-            ])
-            mismatches = len([
-                row for row in successful_files
-                if row.get(key + "_matches_autopsy") is False
-            ])
-            autopsy_check_counts[key] = {
-                "available": available,
-                "matches": matches,
-                "mismatches": mismatches,
-            }
-
-        short_read_skips = len([
-            row for row in skipped_files
-            if "fewer bytes" in str(row.get("reason", ""))
-        ])
-        digest_validation_errors = len([
-            row for row in error_files
-            if row.get("error") == "byte-count/digest validation failed"
-        ])
+        average_cpu = optimized_totals["average_cpu"]  # Eq. 5
+        peak_rss = optimized_totals["peak_rss"]
+        reference_counts = dict(totals["reference_counts"])
+        autopsy_check_counts = dict(totals["autopsy"])
+        short_read_skips = totals["short_read_skips"]
+        digest_validation_errors = totals["digest_validation_errors"]
         bytecount_issue_count = short_read_skips + digest_validation_errors
         if bytecount_issue_count == 0:
             bytecount_main = "PASS"
@@ -3056,20 +3531,12 @@ def _generate_report(job_id):
             warmup_badge = "badge-amber"
             warmup_main_class = "is-warn"
 
-        baseline_matches = len([
-            row for row in successful_files if row.get("baseline_blake3_matches") is True
-        ])
-        baseline_mismatches = len([
-            row for row in file_rows if row.get("baseline_blake3_matches") is False
-            and row.get("baseline_blake3_status") == "ok"
-        ])
+        baseline_matches = totals["baseline_matches"]
+        baseline_mismatches = totals["baseline_mismatches"]
         baseline_main_class = "is-good" if baseline_mismatches == 0 else "is-bad"
         baseline_main_headline = "PASS" if baseline_mismatches == 0 else "FLAGGED"
         baseline_badge = "badge-green" if baseline_mismatches == 0 else "badge-red"
-        integrity_comparisons = len([
-            row for row in successful_files
-            if row.get("baseline_blake3_status") == "ok"
-        ])
+        integrity_comparisons = totals["integrity_comparisons"]
 
         self_test_raw = str(stats.get("self_test", "NOT RUN"))
         self_test_passed = self_test_raw.startswith("PASSED")
@@ -3085,7 +3552,8 @@ def _generate_report(job_id):
         evidence_status = "Completed" if evidence_ok else "Not available"
         evidence_status_class = "is-good" if evidence_ok else "is-bad"
         evidence_status_detail = (
-            "digest recorded to the case blackboard" if evidence_ok
+            ("digest recorded to the case blackboard" if POST_ARTIFACTS
+             else "digest recorded in this report (artifact posting off)") if evidence_ok
             else "no evidence-source digest was recorded for this job"
         )
 
@@ -3093,8 +3561,9 @@ def _generate_report(job_id):
             _files_included_label(optimized_totals)
         )
 
-        error_count = len(error_files)
-        skipped_count = len(skipped_files)
+        error_count = totals["error"]
+        skipped_count = totals["skipped"]
+        success_count = totals["ok"]
         if error_count == 0 and skipped_count == 0:
             issues_class = "is-good"
             issues_detail = "no issues detected during this job"
@@ -3105,14 +3574,8 @@ def _generate_report(job_id):
             issues_class = "is-warn"
             issues_detail = "see the per-file log below"
 
-        category_counts = {}
-        skip_counts = {}
-        for row in successful_files:
-            category = str(row.get("category", "Other"))
-            category_counts[category] = category_counts.get(category, 0) + 1
-        for row in skipped_files:
-            reason = str(row.get("reason", "OTHER"))
-            skip_counts[reason] = skip_counts.get(reason, 0) + 1
+        category_counts = dict(totals["categories"])
+        skip_counts = dict(totals["skip_reasons"])
 
         detail_rows = []
 
@@ -3164,7 +3627,7 @@ def _generate_report(job_id):
                         _status_badge(row.get("status")),
                     )
                 )
-            except Exception as exc:
+            except _CATCHABLE as exc:
                 detail_rows.append(
                     "<tr><td>%s</td><td colspan='12'>Row unavailable: %s</td></tr>"
                     % (_escape(row.get("name", "(unnamed)")), _escape(str(exc)))
@@ -3244,16 +3707,18 @@ def _generate_report(job_id):
                 "passes over the same readable files (files only; the evidence source is "
                 "reported separately). %s The controlled comparison of C0-C4 uses separate "
                 "runs recorded in the trials CSV (30 trials per configuration)."
-                % ("All passes run in the same phase of the ingest job: every file is hashed "
-                   "after Autopsy has queued all files, and the verification passes follow "
-                   "immediately. Each file was read once, untimed, before its evaluated "
-                   "request, so every pass starts from a warm cache." if FILE_CACHE_WARMUP else
+                % (("All passes run in the same phase of the ingest job: files are hashed "
+                    "in groups of up to %d per ingest thread, and each group's verification "
+                    "passes follow immediately. Each file was read once, untimed, before its "
+                    "evaluated request, so every pass starts from a warm cache."
+                    % PENDING_CHUNK_FILES) if FILE_CACHE_WARMUP else
                    "The verification passes run after hashing and may read from a warmer "
                    "file cache.")
             )
             per_file_log_note = (
-                "Every readable file, with its evaluated digest and the baseline BLAKE3, "
-                "MD5 and SHA-256 verification digests."
+                "Totals cover every readable file, with its evaluated digest and the "
+                "baseline BLAKE3, MD5 and SHA-256 verification digests (the table below "
+                "lists problem files and a sample; the file list CSV has every file)."
             )
         else:
             integrity_scope_text = (
@@ -3335,7 +3800,9 @@ def _generate_report(job_id):
                     _format_mib(optimized_totals["peak_rss"])
                     if optimized_totals["peak_rss"] is not None else "N/A"
                 ),
-                ("Digest posted to the case blackboard" if configuration["algorithm"] == "BLAKE3"
+                (("Digest posted to the case blackboard" if POST_ARTIFACTS
+                  else "Digest recorded in this report (artifact posting off)")
+                 if configuration["algorithm"] == "BLAKE3"
                  else "Reference run; no BLAKE3 artifacts posted"),
             )
         )
@@ -3362,9 +3829,9 @@ def _generate_report(job_id):
             )
         )
 
-        unreadable_count = len([
-            row for row in rows
-            if str(row.get("error", "")).startswith(UNREADABLE_PREFIXES)])
+        unreadable_count = totals["unreadable"] + len([
+            row for row in rows if row.get("source_kind") != "File"
+            and str(row.get("error", "")).startswith(UNREADABLE_PREFIXES)])
         recovery_events = stats.get("engine_restarts", 0) + stats.get("batch_fallbacks", 0)
         recovery_text = (
             "%d unreadable item(s) recorded and skipped; %d engine restart(s); "
@@ -3388,7 +3855,7 @@ def _generate_report(job_id):
         if os.path.isfile(logo_source):
             try:
                 shutil.copyfile(logo_source, logo_path)
-            except Exception:
+            except _CATCHABLE:
                 pass
         safe_stem = "".join([
             character if character.isalnum() else "_" for character in evidence_name
@@ -3397,6 +3864,22 @@ def _generate_report(job_id):
         html_path = os.path.join(
             report_dir, "BLAKE3_Hash_Report_%s_%s.html" % (safe_stem, stamp)
         )
+        file_list_path = _finish_file_list(
+            job_id, report_dir, "BLAKE3_Hash_Report_%s_%s" % (safe_stem, stamp))
+        stats["file_list_csv"] = file_list_path
+        listed_rows = len(file_rows)
+        table_note = (
+            "Lists %d of %d recorded files: every error, digest mismatch and unreadable "
+            "file (up to %d), then the first %d hashed files. Folder entries are not "
+            "listed. %s Every total in this report covers all files." % (
+                listed_rows, success_count + error_count + skipped_count,
+                REPORT_PROBLEM_ROWS, REPORT_SAMPLE_ROWS,
+                ("The complete list of every file is in %s." % os.path.basename(file_list_path))
+                if file_list_path else "The complete file list was not written."))
+        artifacts_text = (
+            "posted to the case (Data Artifacts &rarr; BLAKE3 Hash (Optimized))" if POST_ARTIFACTS
+            else "not posted (BLAKE3_POST_ARTIFACTS=0, trial mode); digests are in this "
+                 "report and the file list CSV")
         json_path = os.path.join(
             report_dir, "BLAKE3_Hash_Report_%s_%s.json" % (safe_stem, stamp)
         )
@@ -3582,6 +4065,7 @@ section{margin-top:22px}
 <tr><th>Digest agreement with baseline BLAKE3 (Eq. 13)</th><td>%(agreement)s</td></tr>
 <tr><th>Run CPU utilization (Eq. 5, files)</th><td>%(average_cpu)s</td></tr>
 <tr><th>Recovered problems</th><td>%(recovery_text)s</td></tr>
+<tr><th>BLAKE3 artifacts</th><td>%(artifacts_text)s</td></tr>
 <tr><th>Trials CSV</th><td>%(trials_csv)s</td></tr>
 </table></div>
 </section>
@@ -3604,7 +4088,7 @@ section{margin-top:22px}
 <section id="evidence-source"><h2>Evidence Source Result</h2><p class="section-note">Full-source digest for the complete evidence source, alongside the same independently computed reference algorithms.</p><div class="panel"><table><thead><tr><th>Algorithm</th><th>Role</th><th>Execution Time</th><th>Throughput</th><th>Digest</th></tr></thead><tbody><tr class="primary-row"><td class="algorithm">%(primary_label)s</td><td>Timed pass after the untimed warm-up</td><td>%(evidence_time)s</td><td>%(evidence_rate)s</td><td class="digest">%(evidence_digest)s</td></tr>%(evidence_reference_rows)s</tbody></table><table class="table-kv"><tr><th>SIMD dispatch</th><td>%(simd)s</td></tr><tr><th>Maximum native threads</th><td>%(threads)s</td></tr><tr><th>Engine CPU utilization</th><td>%(evidence_cpu)s</td></tr><tr><th>Engine peak memory</th><td>%(evidence_rss)s</td></tr></table></div></section>
 <section id="benchmark-scope"><h2>Benchmark Details</h2><p class="section-note">Raw counts and cumulative figures underlying the summary and speed comparison above.</p>
 <h3>Coverage</h3>
-<div class="panel"><table class="table-kv"><tr><th>Successfully hashed files</th><td>%(success_count)s</td></tr><tr><th>Data included</th><td>%(file_bytes)s</td></tr><tr><th>Errors</th><td>%(error_count)s</td></tr><tr><th>Detailed rows omitted by safety limit</th><td>%(omitted)s</td></tr></table></div>
+<div class="panel"><table class="table-kv"><tr><th>Successfully hashed files</th><td>%(success_count)s</td></tr><tr><th>Data included</th><td>%(file_bytes)s</td></tr><tr><th>Errors</th><td>%(error_count)s</td></tr><tr><th>Files not listed in the per-file table</th><td>%(omitted)s (all files are in the file list CSV and in every total)</td></tr></table></div>
 <h3>Cross-Algorithm Verification</h3>
 <p class="section-note">How many files each verification pass processed, and whether baseline BLAKE3 agreed with the evaluated digest.</p>
 <div class="panel"><table class="table-kv"><tr><th>Baseline BLAKE3 completed</th><td>%(baseline_count)s files</td></tr><tr><th>Baseline digest verification</th><td>%(baseline_match_summary)s</td></tr><tr><th>SHA-256 completed</th><td>%(sha256_count)s files</td></tr><tr><th>MD5 completed</th><td>%(md5_count)s files</td></tr></table></div>
@@ -3621,7 +4105,7 @@ section{margin-top:22px}
 <div class="stat"><div class="stat-label">Skipped</div><div class="stat-value">%(skipped_count)s</div></div>
 <div class="stat"><div class="stat-label">Aggregate Throughput</div><div class="stat-value">%(aggregate_rate)s</div></div>
 </div><div class="panel"><h3>Evidence Categories</h3><table><thead><tr><th>Category</th><th>Successfully Hashed</th></tr></thead><tbody>%(category_rows)s</tbody></table><h3>Files Skipped</h3><table><thead><tr><th>Reason</th><th>Count</th></tr></thead><tbody>%(skip_rows)s</tbody></table></div></section>
-<section id="performance-log"><h2>Full Per-File Log</h2><p class="section-note">%(per_file_log_note)s</p><div class="total-summary"><div class="total-summary-heading">Successfully Hashed Files <span>%(primary_label)s</span></div><div class="stat-strip"><div class="stat"><div class="stat-label">Files Hashed</div><div class="stat-value">%(success_count)s</div></div><div class="stat"><div class="stat-label">Data Processed</div><div class="stat-value">%(file_bytes)s</div></div><div class="stat"><div class="stat-label">End-to-End Time</div><div class="stat-value emphasis">%(file_time_seconds)s</div></div><div class="stat"><div class="stat-label">Throughput</div><div class="stat-value emphasis">%(aggregate_rate)s</div></div><div class="stat"><div class="stat-label">Average CPU</div><div class="stat-value">%(average_cpu)s</div></div><div class="stat"><div class="stat-label">Peak Memory</div><div class="stat-value">%(peak_rss)s</div></div></div></div><h3>Individual File Results</h3><div class="panel"><table><thead><tr><th>File</th><th>Category</th><th>Bytes</th><th>Evaluated Digest</th><th>Baseline BLAKE3</th><th>Match</th><th>MD5</th><th>SHA-256</th><th>End-to-End ms</th><th>MiB/s</th><th>CPU %%</th><th>Peak Memory</th><th>Status</th></tr></thead><tbody>%(detail_rows)s</tbody></table></div></section>
+<section id="performance-log"><h2>Full Per-File Log</h2><p class="section-note">%(per_file_log_note)s</p><div class="total-summary"><div class="total-summary-heading">Successfully Hashed Files <span>%(primary_label)s</span></div><div class="stat-strip"><div class="stat"><div class="stat-label">Files Hashed</div><div class="stat-value">%(success_count)s</div></div><div class="stat"><div class="stat-label">Data Processed</div><div class="stat-value">%(file_bytes)s</div></div><div class="stat"><div class="stat-label">End-to-End Time</div><div class="stat-value emphasis">%(file_time_seconds)s</div></div><div class="stat"><div class="stat-label">Throughput</div><div class="stat-value emphasis">%(aggregate_rate)s</div></div><div class="stat"><div class="stat-label">Average CPU</div><div class="stat-value">%(average_cpu)s</div></div><div class="stat"><div class="stat-label">Peak Memory</div><div class="stat-value">%(peak_rss)s</div></div></div></div><h3>Individual File Results</h3><p class="section-note">%(table_note)s</p><div class="panel"><table><thead><tr><th>File</th><th>Category</th><th>Bytes</th><th>Evaluated Digest</th><th>Baseline BLAKE3</th><th>Match</th><th>MD5</th><th>SHA-256</th><th>End-to-End ms</th><th>MiB/s</th><th>CPU %%</th><th>Peak Memory</th><th>Status</th></tr></thead><tbody>%(detail_rows)s</tbody></table></div></section>
 <div class="footer">This report documents hashing results, integrity controls, and performance measurements produced during Autopsy ingest.</div>
 </main>
 </div>
@@ -3685,7 +4169,7 @@ section{margin-top:22px}
             "simd": _cell(evidence, "simd_tier", "Native runtime dispatch"),
             "aggregate_rate": _escape(_format_rate(aggregate_rate)),
             "comparison_rows": comparison_rows_html,
-            "success_count": len(successful_files),
+            "success_count": success_count,
             "sha256_count": reference_counts["sha256"],
             "md5_count": reference_counts["md5"],
             "autopsy_sha256_summary": "%d available; %d matched; %d mismatched" % (
@@ -3714,8 +4198,10 @@ section{margin-top:22px}
             "file_time_seconds": _escape(_format_seconds(file_elapsed_ms)),
             "average_cpu": ("%.2f %%" % average_cpu) if average_cpu is not None else "N/A",
             "peak_rss": _format_mib(peak_rss) if peak_rss is not None else "N/A",
-            "error_count": len(error_files),
-            "skipped_count": len(skipped_files),
+            "error_count": error_count,
+            "skipped_count": skipped_count,
+            "table_note": _escape(table_note),
+            "artifacts_text": artifacts_text,
             "omitted": stats.get("rows_omitted", 0),
             "category_rows": "".join(category_rows),
             "skip_rows": "".join(skip_rows),
@@ -3759,7 +4245,7 @@ section{margin-top:22px}
             Case.getCurrentCase().addReport(
                 JFile(html_path), MODULE_NAME, "BLAKE3 Hash Report - " + evidence_name
             )
-        except Exception as exc:
+        except _CATCHABLE as exc:
             IngestServices.getInstance().postMessage(
                 IngestMessage.createMessage(
                     IngestMessage.MessageType.WARNING,
@@ -3776,11 +4262,11 @@ section{margin-top:22px}
         )
         _show_report_popup(html_path)
         return html_path
-    except Exception as exc:
+    except _CATCHABLE as exc:
         trace_text = traceback.format_exc()
         try:
             print("BLAKE3 styled report generation failed:\n" + trace_text)
-        except Exception:
+        except _CATCHABLE:
             pass
         try:
             IngestServices.getInstance().postMessage(
@@ -3792,11 +4278,11 @@ section{margin-top:22px}
                     "Falling back to the minimal report.",
                 )
             )
-        except Exception:
+        except _CATCHABLE:
             pass
         try:
             return _generate_report_minimal(job_id)
-        except Exception as fallback_exc:
+        except _CATCHABLE as fallback_exc:
             try:
                 IngestServices.getInstance().postMessage(
                     IngestMessage.createMessage(
@@ -3805,6 +4291,6 @@ section{margin-top:22px}
                         "Minimal fallback report also failed: " + str(fallback_exc),
                     )
                 )
-            except Exception:
+            except _CATCHABLE:
                 pass
             return None
