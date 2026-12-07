@@ -39,6 +39,8 @@ from optimized_blake3 import (
     TABLE8_BY_CODE,
     TABLE8_CONFIGURATIONS,
     EngineSession,
+    _open_source,
+    _source_size,
     READ_AHEAD,
     describe_stream_transfer,
     detected_simd_tier,
@@ -814,12 +816,47 @@ def _warnings_for(summary: Dict[str, Dict[str, Any]], labels: Dict[str, str]) ->
 DEFAULT_CONFIGURATION_CODES = tuple(c["code"] for c in TABLE8_CONFIGURATIONS)
 
 
-def _expected_digests(paths: Sequence[str]) -> Dict[str, List[str]]:
+def _evidence_items(paths: Sequence[Any]) -> List[Any]:
+    """Local files (resolved, existing, de-duplicated) and files inside disk images.
+
+    Objects that are not paths (``disk_image.ImageEntry``) are kept as they are:
+    they have ``.size``, ``.path`` and ``.open()``, which is all the engine needs.
+    """
+    items: List[Any] = []
+    seen: set = set()
+    for item in paths:
+        if not hasattr(item, "inner_path"):  # a local path (str or Path), not a file inside an image
+            item = str(Path(item).resolve())
+            if not os.path.isfile(item):
+                continue
+            key = item
+        else:
+            key = item.path
+        if key not in seen:
+            seen.add(key)
+            items.append(item)
+    return items
+
+
+def _item_label(item: Any) -> str:
+    return item if isinstance(item, str) else item.path
+
+
+def _item_name(item: Any) -> str:
+    return os.path.basename(item) if isinstance(item, str) else item.name
+
+
+def _item_backing_file(item: Any) -> str:
+    """The file on disk whose modification would invalidate the run."""
+    return item if isinstance(item, str) else item.image.path
+
+
+def _expected_digests(paths: Sequence[Any]) -> Dict[str, List[str]]:
     """Reference digests computed outside the timer with the plain libraries."""
     expected: Dict[str, List[str]] = {"BLAKE3": [], "MD5": [], "SHA-256": []}
     for path in paths:
         hashers = {"BLAKE3": _blake3.blake3(), "MD5": hashlib.md5(), "SHA-256": hashlib.sha256()}
-        with open(path, "rb") as source:
+        with _open_source(path) as source:
             for block in iter(lambda: source.read(8 * MIB), b""):
                 for hasher in hashers.values():
                     hasher.update(block)
@@ -852,8 +889,7 @@ def run_configuration_trials(
     mean of every psutil sample of every request (Eq. 5); memory is the largest
     engine RSS sample (Eq. 6).
     """
-    files = [str(Path(p).resolve()) for p in paths]
-    files = [p for p in dict.fromkeys(files) if os.path.isfile(p)]
+    files = _evidence_items(paths)
     if not files:
         raise ValueError("select at least one file")
     if trials < 1 or warmups < 0:
@@ -862,9 +898,9 @@ def run_configuration_trials(
     if "C0" not in codes:
         raise ValueError("C0 (baseline) is required: every configuration is compared with it")
     chosen = [TABLE8_BY_CODE[code] for code in codes]
-    sizes = [os.path.getsize(p) for p in files]
+    sizes = [_source_size(p) for p in files]
     total_bytes = sum(sizes)
-    snapshot = {p: os.stat(p).st_mtime_ns for p in files}
+    snapshot = {f: os.stat(f).st_mtime_ns for f in {_item_backing_file(p) for p in files}}
     tracker = _Progress(progress, len(codes) * (trials + warmups) + 1)
     expected = _expected_digests(files)
     tracker.step("Computed reference digests for %d files (not timed)" % len(files))
@@ -872,16 +908,20 @@ def run_configuration_trials(
     runs: List[Dict[str, Any]] = []
     per_file: List[Dict[str, Any]] = []
     with EngineSession(engine_command) as session:
+        engine_info = dict(session.engine_info)
+
         def execute(configuration: Dict[str, Any], block: int, position: int, warmup: bool) -> None:
             _check_cancel(cancel)
-            started = time.perf_counter_ns()
             results = session.hash_set(files, configuration)
-            elapsed_s = max(1e-9, (time.perf_counter_ns() - started) / 1e9)
+            # Same definition as the Autopsy module's file_hashing_ms: the sum of
+            # the timed requests (each after its untimed warm-up read), with a
+            # batch's round trip counted once.
+            elapsed_s = max(1e-9, sum(float(r.get("end_to_end_ms") or 0.0) for r in results) / 1000.0)
             reference = expected[configuration["algorithm"]]
             for path, result, digest in zip(files, results, reference):
                 if result.get("status") != "ok" or result.get("digest") != digest:
                     raise RuntimeError("%s produced a wrong or missing digest for %s (%s); results "
-                                       "discarded" % (configuration["label"], os.path.basename(path),
+                                       "discarded" % (configuration["label"], _item_name(path),
                                                       result.get("message") or result.get("digest")))
             cpu_total = cpu_count = 0.0
             for result in results:
@@ -948,6 +988,8 @@ def run_configuration_trials(
                 "threads": cores, "observed_speedup": comparison["speedup"],
                 "parallel_fraction": amdahl_parallel_fraction(comparison["speedup"], cores)}
     warnings = _warnings_for(summary, labels)
+    if engine_info.get("note"):
+        warnings.append(engine_info["note"])
     if trials < DEFAULT_TRIALS:
         warnings.append("%d trials per configuration; the thesis protocol uses %d."
                         % (trials, DEFAULT_TRIALS))
@@ -962,11 +1004,13 @@ def run_configuration_trials(
         "experiment": "Table 8 configurations on one evidence file set (Section 3.5)",
         "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "host": host_information(),
+        "engine": engine_info,
         "design": {
             "trials_per_configuration": trials, "warmup_blocks": warmups,
             "order": "rotated in each trial block", "pairing": "by trial block",
-            "timing_scope": "first request to last response for the whole file set, through the "
-                            "engine data stream (Eq. 2)",
+            "timing_scope": "sum of the timed requests for the whole file set, each after an untimed "
+                            "warm-up read, batch round trips counted once — the Autopsy module's "
+                            "file_hashing_ms (Eq. 2)",
             "tests": "Shapiro-Wilk on paired differences, then paired t-test or Wilcoxon signed-rank; "
                      "Holm over the comparisons with C0; d_z = mean(d)/s_d (Eq. 12)",
             "simd": detected_simd_tier() + " — identical in every configuration (not a technique)",
@@ -979,7 +1023,8 @@ def run_configuration_trials(
             "small_files": sum(1 for s in sizes if s < SMALL_FILE_LIMIT),
             "large_files": sum(1 for s in sizes if s >= SMALL_FILE_LIMIT),
             "smallest_bytes": min(sizes), "largest_bytes": max(sizes),
-            "categories": sorted({classify_format(p) for p in files}),
+            "categories": sorted({classify_format(_item_name(p)) for p in files}),
+            "inside_disk_images": sorted({p.image.path for p in files if not isinstance(p, str)}),
         },
         "configurations": [TABLE8_BY_CODE[code] for code in codes],
         "summary": summary,
@@ -989,7 +1034,7 @@ def run_configuration_trials(
         "size_tiers": _size_tier_table(per_file, codes),
         "warnings": warnings,
         "runs": runs,
-        "file_paths": files,
+        "file_paths": [_item_label(p) for p in files],
     }
 
 
@@ -1235,6 +1280,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     trials.add_argument("--trials", type=int, default=DEFAULT_TRIALS)
     trials.add_argument("--warmups", type=int, default=1)
     trials.add_argument("--output", default=".", help="folder for JSON/CSV results")
+    trials.add_argument("--image-as-file", action="store_true",
+                        help="hash disk images as single files instead of the files inside them")
     autopsy = sub.add_parser("autopsy", help="analyze the trials CSV written by the Autopsy module")
     autopsy.add_argument("trials_csv")
     autopsy.add_argument("--output", default=".", help="folder for JSON/CSV results")
@@ -1258,14 +1305,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
     printer = lambda message, fraction: print("[%5.1f%%] %s" % (fraction * 100, message), file=sys.stderr)
     stamp = time.strftime("%Y%m%d_%H%M%S")
-    paths: List[str] = []
-    for path in args.paths:
-        if os.path.isdir(path):
-            paths.extend(str(p) for p in sorted(Path(path).rglob("*")) if p.is_file())
-        else:
-            paths.append(path)
-    report = run_configuration_trials(paths, configurations=args.configurations, trials=args.trials,
-                                      warmups=args.warmups, progress=printer)
+    from disk_image import expand_inputs
+    # Disk images are replaced by the files inside them (like an Autopsy data source).
+    items, images, image_summaries = expand_inputs(args.paths, open_images=not args.image_as_file)
+    try:
+        report = run_configuration_trials(items, configurations=args.configurations,
+                                          trials=args.trials, warmups=args.warmups, progress=printer)
+        report["disk_images"] = image_summaries
+    finally:
+        for image in images:
+            image.close()
     written = export_report(report, args.output, "technique_evaluation_" + stamp)
     print(json.dumps(written, indent=2))
     return 0

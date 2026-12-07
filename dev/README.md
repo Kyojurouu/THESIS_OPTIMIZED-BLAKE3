@@ -11,6 +11,7 @@ Implements thesis Chapter 3, Sections 3.4–3.5.
 | `../autopsy_plugin/BLAKE3_Autopsy_Module/optimized_blake3_hasher.exe` | Packaged engine (PyInstaller one-file build of `optimized_blake3.py`). |
 | `benchmark_blake3.py` | Equations 1–19, the Section 3.5 statistics, and `autopsy` trial analysis. |
 | `blake3_validation.py` | V1–V3 correctness checks and H1–H4 hash-behaviour tests. |
+| `disk_image.py` | Files inside disk images (raw, split raw, E01) via The Sleuth Kit (`pytsk3`) and libewf; used by Hash Files, Technique Evaluation and hash-list re-checks. |
 | `build_sidecar.ps1` | Builds and self-tests the engine executable. |
 | `tests/` | Unit tests, plus `test_autopsy_module_flow.py`, which runs the ingest module under CPython with stand-in Autopsy classes against the real engine. |
 

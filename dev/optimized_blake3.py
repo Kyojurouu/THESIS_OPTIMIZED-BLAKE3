@@ -1720,6 +1720,20 @@ def engine_command(path: Optional[os.PathLike[str] | str] = None) -> List[str]:
     return command
 
 
+def _source_size(source: Any) -> int:
+    """Size of a local path, or of an object with ``.size`` (e.g. a file inside a disk image)."""
+    if isinstance(source, (str, bytes, Path)):
+        return os.path.getsize(source)
+    return int(source.size)
+
+
+def _open_source(source: Any) -> Any:
+    """Binary stream for a local path, or ``source.open()`` for other evidence objects."""
+    if isinstance(source, (str, bytes, Path)):
+        return open(source, "rb", buffering=0)
+    return source.open()
+
+
 class EngineSession:
     """Client of the persistent ``--server`` data stream (thesis Section 3.4).
 
@@ -1790,7 +1804,7 @@ class EngineSession:
         view = memoryview(self._warm_buffer)
         for path in paths:
             try:
-                with open(path, "rb", buffering=0) as source:
+                with _open_source(path) as source:
                     while source.readinto(view):
                         pass
             except OSError:
@@ -1806,7 +1820,7 @@ class EngineSession:
             buffer = self._buffers[chunk] = bytearray(max(1, chunk))
         view = memoryview(buffer)
         remaining = size
-        with open(path, "rb", buffering=0) as source:
+        with _open_source(path) as source:
             while remaining:
                 count = source.readinto(view[:min(chunk, remaining)])
                 if not count:
@@ -1824,7 +1838,7 @@ class EngineSession:
         def reader() -> None:
             remaining = size
             try:
-                with open(path, "rb", buffering=0) as source:
+                with _open_source(path) as source:
                     while remaining:
                         buffer = free.get()
                         if buffer is None:
@@ -1870,14 +1884,14 @@ class EngineSession:
         return self._read_result()
 
     def hash_file(self, path: str, profile: str, adaptive: bool) -> Dict[str, Any]:
-        size = os.path.getsize(path)
+        size = _source_size(path)
         self.process.stdin.write(json.dumps({"size": size, "profile": profile}).encode("ascii") + b"\n")
         self._write_file(path, size, adaptive)
         self.process.stdin.flush()
         return self._read_result()
 
     def hash_batch(self, paths: Sequence[str], profile: str, adaptive: bool) -> List[Dict[str, Any]]:
-        sizes = [os.path.getsize(p) for p in paths]
+        sizes = [_source_size(p) for p in paths]
         header = {"batch": len(paths), "requests": [{"size": s, "profile": profile} for s in sizes]}
         self.process.stdin.write(json.dumps(header).encode("ascii") + b"\n")
         for path, size in zip(paths, sizes):
@@ -1903,7 +1917,7 @@ class EngineSession:
             started = time.perf_counter_ns()
             batch = self.hash_batch(group, profile, adaptive)
             elapsed_ms = (time.perf_counter_ns() - started) / 1e6
-            sizes = [os.path.getsize(p) for p in group]
+            sizes = [_source_size(p) for p in group]
             total = float(sum(sizes))
             for index, size, result in zip(pending, sizes, batch):
                 share = size / total if total > 0 else 1.0 / len(batch)
@@ -1913,7 +1927,7 @@ class EngineSession:
             pending.clear()
 
         for index, path in enumerate(paths):
-            if configuration["batching"] and os.path.getsize(path) < SMALL_FILE_LIMIT:
+            if configuration["batching"] and _source_size(path) < SMALL_FILE_LIMIT:
                 pending.append(index)
                 if len(pending) >= BATCH_WINDOW:
                     flush()
@@ -2379,10 +2393,13 @@ def parse_hash_list(path: os.PathLike[str] | str) -> Dict[str, Any]:
             int(digest, 16)
         except ValueError:
             raise ValueError("line %d does not start with a hexadecimal digest" % number)
-        file_path = Path(file_part)
+        # "<image>::<inner path>" names a file inside a disk image (disk_image.py).
+        outer, separator, inner = file_part.partition("::")
+        file_path = Path(outer)
         if not file_path.is_absolute():
             file_path = list_path.parent / file_path
-        entries.append({"line": number, "expected": digest, "path": str(file_path.resolve())})
+        entries.append({"line": number, "expected": digest,
+                        "path": str(file_path.resolve()) + (separator + inner if separator else "")})
     if not entries:
         raise ValueError("the hash list is empty")
     if algorithm is None:
@@ -2408,7 +2425,8 @@ def verify_hash_list(
     parsed = parse_hash_list(path)
     algorithm = parsed["algorithm"]
     entries = parsed["entries"]
-    present = [e for e in entries if os.path.isfile(e["path"])]
+    virtual = [e for e in entries if "::" in e["path"]]
+    present = [e for e in entries if "::" not in e["path"] and os.path.isfile(e["path"])]
     if algorithm == "blake3":
         report = hash_paths([e["path"] for e in present], progress=progress, cancel=cancel, pool=pool)
         actual = {r["path"]: (r["blake3"], r["status"], r["error"]) for r in report["files"]}
@@ -2426,6 +2444,9 @@ def verify_hash_list(
             actual[entry["path"]] = (result.digest, result.status, result.error or "")
             done += sizes[entry["path"]]
             job.set(done, "Checked " + name, force=True)
+    if virtual:
+        from disk_image import verify_virtual_entries  # files inside disk images
+        actual.update(verify_virtual_entries(virtual, algorithm, cancel=cancel))
     results = []
     for entry in entries:
         if entry["path"] not in actual:
@@ -2454,6 +2475,8 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="optional extra passes; Optimized BLAKE3 always runs")
     parser.add_argument("--save", help="folder for a hash report and .b3 hash list")
     parser.add_argument("--check", help="re-check files against a saved hash list")
+    parser.add_argument("--inside-images", action="store_true",
+                        help="also hash the files inside disk images (.dd .img .raw .001 .E01 ...)")
     return parser
 
 
@@ -2481,14 +2504,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.benchmark:
         print(json.dumps(_benchmark(args.paths, max(1, args.rounds), args.threads), indent=2))
         return 0
-    if args.extra or args.save or any(os.path.isdir(p) for p in args.paths):
+    if args.extra or args.save or args.inside_images or any(os.path.isdir(p) for p in args.paths):
         files: List[str] = []
         for path in args.paths:
             if os.path.isdir(path):
                 files.extend(str(p) for p in sorted(Path(path).rglob("*")) if p.is_file())
             else:
                 files.append(path)
-        report = hash_paths(files, extra_algorithms=args.extra)
+        if args.inside_images:
+            from disk_image import hash_with_image_contents
+            report = hash_with_image_contents(files, extra_algorithms=args.extra)
+        else:
+            report = hash_paths(files, extra_algorithms=args.extra)
         for record in report["files"]:
             if record["status"] == "ok":
                 print("%s  %s" % (record["blake3"], record["path"]))

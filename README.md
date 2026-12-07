@@ -98,8 +98,8 @@ Five pages, all visible:
 
 | Page | What it is for |
 |---|---|
-| **Hash Files** | Hash files or folders with Optimized BLAKE3 (optional Standard BLAKE3, SHA-256, MD5); save a `.b3` hash list and CSV/JSON report; re-check files against a saved list. |
-| **Technique Evaluation** | Each optimization on its own and together (Table 8: C0, C1 buffer sizing only, C2 batching only, C3 threading only, C4 all, R1 MD5, R2 SHA-256) on a set of evidence files, through the same engine data stream as the Autopsy module; rotated order, 30 trials, Section 3.5 statistics, speed by file size. |
+| **Hash Files** | Hash files or folders with Optimized BLAKE3 (optional Standard BLAKE3, SHA-256, MD5); disk images are hashed as one file **and** (option, on by default) every file inside them is hashed; save a `.b3` hash list and CSV/JSON report; re-check files against a saved list, including files inside images. |
+| **Technique Evaluation** | Each optimization on its own and together (Table 8: C0, C1 buffer sizing only, C2 batching only, C3 threading only, C4 all, R1 MD5, R2 SHA-256) on a set of evidence files or **the files inside disk images** ("Add disk image…", like an Autopsy data source), through the same engine data stream as the Autopsy module; rotated order, 30 trials, Section 3.5 statistics, speed by file size. |
 | **Correctness Verification** | V1–V3 correctness checks and the H1–H4 hash-behaviour tests. |
 | **Overview** | The three techniques, the configurations, what is kept constant, this computer. |
 | **Methodology** | Equations 1–19 and the statistical analysis plan (exportable as Markdown). |
@@ -107,15 +107,35 @@ Five pages, all visible:
 Native SIMD is chosen automatically by the BLAKE3 library and is identical in every configuration;
 it is not a studied technique (Section 1.5), so there is no "SIMD only" configuration.
 
+## Disk images
+
+`dev/disk_image.py` reads the files inside forensic disk images with The Sleuth Kit (`pytsk3`, the
+library Autopsy is built on) and libewf (`libewf-python`), both in `requirements.txt`:
+
+- **Images:** raw (`.dd .img .raw .bin .iso`), split raw (`.001`, `.002`, …) and E01 (all segments).
+- **Volumes:** every partition (named `vol2`, `vol3`, … as in Autopsy); an image without a partition
+  table is read as one file system (NTFS, FAT/exFAT, ext2/3/4, HFS+, ISO 9660, … as supported by TSK).
+- **Files:** allocated files, deleted files whose content is still referenced, orphan files,
+  file-system metadata files (`$MFT`, `$FAT1`, …) and NTFS alternate data streams.
+- **Skipped (counted):** directories and unallocated space, as in the Autopsy module. File slack and
+  carved files are not produced.
+- A file inside an image is named `<image>::<path>`, e.g. `usb.dd::/vol2/DOCS/REPORT.PDF`, in
+  results, reports and `.b3` hash lists. Each file is streamed to the same engine as the Autopsy
+  module (Optimized BLAKE3 = C4; Standard BLAKE3 = C0; SHA-256 = R2; MD5 = R1).
+
+Without `pytsk3`, images are still hashed as single files and the app says what to install.
+
 ## Command line
 
 ```bash
 cd dev
 python optimized_blake3.py FILE_OR_FOLDER [...] [--extra blake3_standard sha256] [--save ../results]
+python optimized_blake3.py usb.dd --inside-images --save ../results   # also the files inside the image
 python optimized_blake3.py --check ../results/hashes_YYYYMMDD_HHMMSS.b3
 python optimized_blake3.py --self-test
 python benchmark_blake3.py autopsy TRIALS_CSV --output ../results
-python benchmark_blake3.py trials FILES_OR_FOLDERS --trials 30 --output ../results
+python benchmark_blake3.py trials FILES_FOLDERS_OR_IMAGES --trials 30 --output ../results
+#   disk images are replaced by the files inside them; --image-as-file hashes the image file only
 python blake3_validation.py [optional-file] --output verification.json
 python dataset_tool.py manifest ../digital_evidence_dataset
 python -m pytest -q tests

@@ -9,3 +9,8 @@ psutil>=5.9.0
 
 # Optional: richer SIMD capability reporting (Windows API fallback is built in)
 py-cpuinfo>=9.0.0
+
+# Disk images: hash the files inside raw/split/E01 images (The Sleuth Kit, libewf).
+# Optional: without them, disk images are hashed as single files only.
+pytsk3>=20250801
+libewf-python>=20240506

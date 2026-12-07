@@ -47,12 +47,12 @@ from blake3_validation import (                                   # noqa: E402
     run_validation,
 )
 from dataset_tool import format_size, size_tier                   # noqa: E402
+import disk_image                                                 # noqa: E402
 from optimized_blake3 import (                                    # noqa: E402
     BATCH_WINDOW,
     MIB,
     READ_AHEAD,
     SMALL_FILE_LIMIT,
-    STREAM_BUFFER_CAP,
     TABLE8_CONFIGURATIONS,
     describe_stream_transfer,
     THESIS_TITLE,
@@ -62,7 +62,6 @@ from optimized_blake3 import (                                    # noqa: E402
     OperationCancelled,
     describe_buffer_tiers,
     detected_simd_tier,
-    hash_paths,
     make_worker_pool,
     physical_cpu_count,
     system_summary,
@@ -217,6 +216,8 @@ def method_label(record: Dict[str, Any]) -> str:
         return "Sequential reads (%s) · %s threads" % (reason, threads)
     if "mmap" in method:
         return "Memory-mapped · %s threads" % threads
+    if "inside disk image" in method:
+        return "Inside disk image · C4 · %s thread%s" % (threads, "" if threads == "1" else "s")
     if method.startswith("batched"):
         return "Batched · worker pool"
     if method.startswith("single-thread"):
@@ -746,6 +747,7 @@ class HashFilesTab(_Tab):
         self._path_set: set = set()
         self._sizes: Dict[str, int] = {}
         self._shown: set = set()       # paths that have a row in the table
+        self._image_rows: set = set()  # rows for files inside disk images (added after hashing)
         self._report: Optional[Dict[str, Any]] = None
         _heading(self.body, "Hash Files",
                  "Fingerprint evidence with Optimized BLAKE3: adaptive buffer sizing, batching of small "
@@ -799,6 +801,24 @@ class HashFilesTab(_Tab):
             check(cell, name, var).pack(side="left")
             _cap(cell, "— " + detail).pack(side="left", padx=(4, 0))
 
+        # Disk images
+        images = _section(self.body, "Disk images",
+                          "A disk image (%s) is always hashed as one file, like Autopsy's evidence-source "
+                          "hash. This option also hashes every file inside it." % ", ".join(
+                              e for e in disk_image.IMAGE_EXTENSIONS) + " / .E01")
+        self._inside_images = tk.BooleanVar(value=True)
+        image_row = frame(images)
+        image_row.pack(fill="x")
+        image_check = check(image_row, "Also hash the files inside disk images", self._inside_images)
+        image_check.pack(side="left")
+        ready, detail = disk_image.available()
+        _cap(image_row, "— " + ("files of every partition, including deleted files and metadata files, "
+                                "read with The Sleuth Kit like Autopsy (%s)" % detail if ready else detail)
+             ).pack(side="left", padx=(4, 0))
+        if not ready:
+            self._inside_images.set(False)
+            image_check.configure(state="disabled")
+
         # Run bar
         run = card(self.body, pady=16)
         run_row = frame(run)
@@ -815,7 +835,9 @@ class HashFilesTab(_Tab):
         self._compare_banner = Banner(banners, bg="bg")
         self._compare_banner.pack(fill="x", pady=(0, 6))
         self._extras_banner = Banner(banners, bg="bg")
-        self._extras_banner.pack(fill="x", pady=(0, 10))
+        self._extras_banner.pack(fill="x", pady=(0, 6))
+        self._images_banner = Banner(banners, bg="bg")
+        self._images_banner.pack(fill="x", pady=(0, 10))
 
         # Results
         results = _section(self.body, "Results",
@@ -887,8 +909,12 @@ class HashFilesTab(_Tab):
         self._table.fit_columns()
 
     def _row(self, record):
+        name = record["name"]
+        if record.get("inside_image"):
+            name = "   ↳ " + record.get("inner_path", name) + (
+                "  (deleted)" if record.get("kind") == "deleted file" else "")
         values = {
-            "name": record["name"], "size": format_size(record.get("size_bytes", 0)),
+            "name": name, "size": format_size(record.get("size_bytes", 0)),
             "blake3": record.get("blake3", ""), "time": "", "folder": record.get("folder", ""),
             "status": {"ok": "✔ Hashed", "error": "✘ Error", "ready": "Ready"}.get(
                 record["status"], record["status"]),
@@ -971,12 +997,14 @@ class HashFilesTab(_Tab):
         self._path_set.clear()
         self._sizes.clear()
         self._shown.clear()
+        self._image_rows.clear()
         self._table.delete(*self._table.get_children())
         self._report = None
         for tile in self._tiles:
             tile.set("—")
         self._compare_banner.hide()
         self._extras_banner.hide()
+        self._images_banner.hide()
         self._sel_name.set("Nothing selected")
         self._sel_digest.set("")
         self._update_count()
@@ -991,17 +1019,21 @@ class HashFilesTab(_Tab):
             return
         extras = [k for k, var in self._extra_vars.items() if var.get()]
         paths = list(self._paths)
+        inside = bool(self._inside_images.get())
         pool = self.app.worker_pool  # warm pool (None while it is still starting)
         self.busy = True
         self._hash_btn.configure(state="disabled")
         self._compare_banner.hide()
         self._extras_banner.hide()
+        self._images_banner.hide()
+        self._remove_image_rows()
         for path in self._shown:  # only rows that exist in the table
             set_row_tags(self._table, path, ("pending",))
             self._table.set(path, "status", "Waiting…")
         task = BackgroundTask(
-            self, lambda progress, cancel: hash_paths(paths, extra_algorithms=extras, pool=pool,
-                                                      progress=progress, cancel=cancel),
+            self, lambda progress, cancel: disk_image.hash_with_image_contents(
+                paths, extra_algorithms=extras, include_contents=inside, pool=pool,
+                progress=progress, cancel=cancel),
             on_progress=self._progress.update_progress, on_done=self._done,
             on_error=self._error, on_cancel=self._cancelled)
         self._progress.start(task.cancel, "Hashing…")
@@ -1014,18 +1046,31 @@ class HashFilesTab(_Tab):
         if report.get("worker_pool_failed"):
             self.app.reset_worker_pool()
         self._refresh_columns(report["algorithms"])
+        positions: Dict[str, int] = {}
         for record in report["files"]:
+            tags = ("pass",) if record["status"] == "ok" else ("fail",)
             if self._table.exists(record["path"]):
                 self._table.item(record["path"], values=self._row(record))
-                set_row_tags(self._table, record["path"],
-                             ("pass",) if record["status"] == "ok" else ("fail",))
+                set_row_tags(self._table, record["path"], tags)
+            elif record.get("inside_image") and self._table.exists(record["inside_image"]) \
+                    and len(self._shown) + len(self._image_rows) < self.DISPLAY_LIMIT:
+                parent = record["inside_image"]
+                positions[parent] = positions.get(parent, self._table.index(parent)) + 1
+                self._table.insert("", positions[parent], iid=record["path"], values=self._row(record),
+                                   tags=tags)
+                self._image_rows.add(record["path"])
+        self._show_image_summary(report.get("disk_images", []))
         seconds = report["blake3_seconds"]
         errors = report["error_count"]
         self._tiles[0].set("%d / %d" % (report["ok_count"], report["file_count"]),
                            "all files hashed" if not errors else "%d could not be hashed" % errors,
                            "success" if not errors else "danger")
         self._tiles[1].set(format_size(report["total_bytes"]), "hashed")
-        self._tiles[2].set(fmt_ms(seconds * 1000.0), "wall-clock time for this job")
+        image_seconds = report.get("image_contents_seconds") or 0.0
+        self._tiles[2].set(fmt_ms(seconds * 1000.0),
+                           "wall-clock time for the selected files" + (
+                               " · %s more inside disk images" % fmt_ms(image_seconds * 1000.0)
+                               if image_seconds else ""))
         self._tiles[3].set("%.0f MiB/s" % report["blake3_throughput_mib_s"], "Optimized BLAKE3")
         comparison = report.get("standard_comparison")
         if comparison:
@@ -1057,6 +1102,33 @@ class HashFilesTab(_Tab):
             self._table.selection_set(children[0])
         self._compare()
         self.status("Hashing complete")
+
+    def _remove_image_rows(self):
+        for iid in list(self._image_rows):
+            if self._table.exists(iid):
+                self._table.delete(iid)
+        self._image_rows.clear()
+
+    def _show_image_summary(self, images):
+        if not images:
+            self._images_banner.hide()
+            return
+        parts, failed = [], False
+        for image in images:
+            name = os.path.basename(image["image"])
+            if image.get("error"):
+                failed = True
+                parts.append("%s: %s" % (name, image["error"]))
+                continue
+            systems = ", ".join("%s %s" % (fs["type"], "" if fs["volume"].startswith("(") else fs["volume"])
+                                for fs in image["file_systems"]).replace(" ,", ",")
+            skipped = image.get("skipped") or {}
+            parts.append("%s (%s): %d of %d files inside hashed%s" % (
+                name, systems.strip(), image["ok"], image["files"],
+                "; skipped " + ", ".join("%d %s" % (n, k) for k, n in sorted(skipped.items()))
+                if skipped else ""))
+        self._images_banner.show("Disk images — " + "  ·  ".join(parts),
+                                 "danger" if failed else "info")
 
     def _cancelled(self):
         self.busy = False
@@ -1295,8 +1367,16 @@ class TechniqueBenchmarkTab(_Tab):
         buttons.pack(fill="x", pady=(0, 10))
         FlatButton(buttons, "Add files…", self._add_files, kind="primary").pack(side="left", padx=(0, 6))
         FlatButton(buttons, "Add folder…", self._add_folder).pack(side="left", padx=(0, 6))
+        self._image_btn = FlatButton(buttons, "Add disk image…", self._add_image)
+        self._image_btn.pack(side="left", padx=(0, 6))
         FlatButton(buttons, "Remove selected", self._remove, kind="ghost", size="sm").pack(side="left", padx=6)
         FlatButton(buttons, "Clear", self._clear, kind="ghost", size="sm").pack(side="left")
+        ready, detail = disk_image.available()
+        _cap(setup, ("A disk image adds the files inside it (every partition, read with The Sleuth Kit like an "
+                     "Autopsy data source), not the image file itself." if ready else
+                     "Disk images: " + detail), wraplength=980, justify="left").pack(fill="x", pady=(0, 6))
+        self._images: List[Any] = []   # opened disk images (closed on Clear)
+        self._image_summaries: List[Dict[str, Any]] = []
         self._file_summary = tk.StringVar(value="No files yet.")
         tk.Label(setup, textvariable=self._file_summary, bg=P["surface"], fg=P["text_soft"],
                  font=F["body"], anchor="w").pack(fill="x", pady=(0, 8))
@@ -1382,31 +1462,91 @@ class TechniqueBenchmarkTab(_Tab):
         for i, chip in enumerate(self._chips):
             chip.set_kind("chip_on" if i == index else "chip_off")
 
+    @staticmethod
+    def _key(item) -> str:
+        return item if isinstance(item, str) else item.path
+
+    @staticmethod
+    def _size(item) -> int:
+        return os.path.getsize(item) if isinstance(item, str) else item.size
+
+    @staticmethod
+    def _display(item) -> str:
+        if isinstance(item, str):
+            return os.path.basename(item)
+        return "%s › %s%s" % (os.path.basename(item.image.path), item.inner_path,
+                              "  (deleted)" if item.kind == "deleted file" else "")
+
     def _refresh_files(self):
         self._file_table.delete(*self._file_table.get_children())
-        sizes = []
-        for path in self._files[:2000]:
-            size = os.path.getsize(path)
-            sizes.append(size)
-            tree_insert(self._file_table, (os.path.basename(path), format_size(size), size_tier(size),
+        for item in self._files[:2000]:
+            size = self._size(item)
+            tree_insert(self._file_table, (self._display(item), format_size(size), size_tier(size),
                                            "multithreading" if size >= SMALL_FILE_LIMIT else "batching"),
-                        iid=path)
-        sizes = [os.path.getsize(p) for p in self._files]
+                        iid=self._key(item))
+        sizes = [self._size(item) for item in self._files]
         small = sum(1 for s in sizes if s < SMALL_FILE_LIMIT)
+        inside = sum(1 for item in self._files if not isinstance(item, str))
         self._file_summary.set(
             "No files yet." if not sizes else
-            "%d files · %s · %d below %s (batching applies) · %d of %s or more (threading applies)"
-            % (len(sizes), format_size(sum(sizes)), small, LIMIT_TEXT, len(sizes) - small, LIMIT_TEXT))
+            "%d files%s · %s · %d below %s (batching applies) · %d of %s or more (threading applies)"
+            % (len(sizes), " (%d inside disk images)" % inside if inside else "", format_size(sum(sizes)),
+               small, LIMIT_TEXT, len(sizes) - small, LIMIT_TEXT))
 
     def _add(self, paths):
-        known = set(self._files)
+        known = {self._key(item) for item in self._files}
         for path in paths:
+            if not isinstance(path, str):  # a file inside a disk image
+                if path.path not in known:
+                    self._files.append(path)
+                    known.add(path.path)
+                continue
             path = str(Path(path).resolve())
             if os.path.isfile(path) and path not in known:
                 self._files.append(path)
                 known.add(path)
-        self._files.sort(key=os.path.getsize)
+        self._files.sort(key=self._size)
         self._refresh_files()
+
+    def _add_image(self):
+        if self.guard_busy():
+            return
+        ready, detail = disk_image.available()
+        if not ready:
+            messagebox.showwarning("Disk images unavailable", detail)
+            return
+        chosen = filedialog.askopenfilenames(title="Select disk images", filetypes=[
+            ("Disk images", " ".join("*" + e for e in disk_image.IMAGE_EXTENSIONS) + " *.E01"),
+            ("All files", "*.*")])
+        if not chosen:
+            return
+        self.busy = True
+
+        def work(progress, cancel):
+            opened = []
+            for number, path in enumerate(chosen):
+                progress("Reading the file systems of %s…" % os.path.basename(path), number / len(chosen))
+                opened.append(disk_image.list_contents(path))
+            return opened
+
+        def done(opened):
+            self.busy = False
+            for image, entries, skipped in opened:
+                self._images.append(image)
+                summary = image.summary()
+                summary.update(files=len(entries), skipped=skipped)
+                self._image_summaries.append(summary)
+                self._add(entries)
+            self._progress.finish("Added the files inside %d disk image(s)." % len(opened))
+
+        def error(message, trace):
+            self.busy = False
+            self._progress.finish("Could not read the disk image: " + message)
+            self.report_error(message, trace)
+
+        BackgroundTask(self, work, on_progress=self._progress.update_progress, on_done=done,
+                       on_error=error)
+        self._progress.start(None, "Reading disk image…")
 
     def _add_files(self):
         self._add(filedialog.askopenfilenames(title="Select evidence files"))
@@ -1417,12 +1557,18 @@ class TechniqueBenchmarkTab(_Tab):
             self._add([str(p) for p in Path(folder).rglob("*") if p.is_file()])
 
     def _remove(self):
-        for iid in self._file_table.selection():
-            self._files.remove(iid)
+        selected = set(self._file_table.selection())
+        self._files = [item for item in self._files if self._key(item) not in selected]
         self._refresh_files()
 
     def _clear(self):
+        if self.busy:
+            return
         self._files.clear()
+        for image in self._images:
+            image.close()
+        self._images.clear()
+        self._image_summaries.clear()
         self._refresh_files()
 
     # run
@@ -1439,7 +1585,8 @@ class TechniqueBenchmarkTab(_Tab):
             return
         codes = [code for code, var in self._config_vars.items() if var.get() or code == "C0"]
         files = list(self._files)
-        planned = planned_read_bytes([os.path.getsize(f) for f in files], trials, 1, len(codes))
+        summaries = [dict(summary) for summary in self._image_summaries]
+        planned = planned_read_bytes([self._size(f) for f in files], trials, 1, len(codes))
         if planned > 200 * 1024 ** 3 and not messagebox.askyesno(
                 "Large evaluation", "This evaluation reads about %s in total. At 2 GB/s that takes about "
                 "%.1f hours. Continue?" % (format_size(planned), planned / (2 * 1024 ** 3) / 3600)):
@@ -1450,6 +1597,7 @@ class TechniqueBenchmarkTab(_Tab):
         def work(progress, cancel):
             report = run_configuration_trials(files, configurations=codes, trials=trials, warmups=1,
                                               progress=progress, cancel=cancel)
+            report["disk_images"] = summaries
             report["exports"] = export_report(report, RESULTS_DIR, "technique_evaluation_" + timestamp())
             return report
 
@@ -1501,6 +1649,18 @@ class TechniqueBenchmarkTab(_Tab):
                 notes.append("Amdahl's Law (Eq. 11): the %s speedup on %d threads implies a parallel portion "
                              "P = %.2f." % (code, amdahl["threads"], amdahl["parallel_fraction"]))
         exports = report["exports"]
+        for image in report.get("disk_images") or []:
+            notes.append("Disk image %s: %s · %d files inside used" % (
+                os.path.basename(image["image"]),
+                ", ".join("%s %s" % (fs["type"], fs["volume"]) for fs in image["file_systems"]),
+                image["files"]))
+        engine = report.get("engine") or {}
+        if engine:
+            notes.append("Engine: %s%s · SHA-256 %s" % (
+                engine.get("kind", ""),
+                " (the same file the Autopsy module runs; its report shows the same SHA-256)"
+                if engine.get("kind") == "packaged executable" else "",
+                engine.get("sha256", "")))
         notes.append("Saved: %s · %s · %s" % (exports["json"], exports["summary_csv"], exports["runs_csv"]))
         if report["warnings"]:
             notes.append("Notes: " + " ".join(report["warnings"]))
