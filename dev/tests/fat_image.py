@@ -33,8 +33,13 @@ def _entry(name: bytes, attr: int, cluster: int, size: int, deleted: bool = Fals
 
 
 def build_fat16(files: Sequence[Tuple[str, bytes, bool]], size_bytes: int = 8 * 1024 * 1024,
-                sectors_per_cluster: int = 1, hidden_sectors: int = 0) -> bytes:
-    """``files``: (path such as "DOCS/REPORT.PDF", content, deleted). Returns the volume bytes."""
+                sectors_per_cluster: int = 1, hidden_sectors: int = 0,
+                stale_folders: Sequence[str] = ()) -> bytes:
+    """``files``: (path such as "DOCS/REPORT.PDF", content, deleted). Returns the volume bytes.
+
+    ``stale_folders``: folders that also get a deleted root entry pointing to the
+    same cluster, placed before the real entry (like a folder that was moved).
+    """
     total = size_bytes // SECTOR
     reserved, fats, root_entries = 1, 2, 512
     root_sectors = root_entries * 32 // SECTOR
@@ -88,6 +93,8 @@ def build_fat16(files: Sequence[Tuple[str, bytes, bool]], size_bytes: int = 8 * 
         if len(entries) > cluster_bytes:
             raise ValueError("too many files in one folder for one cluster")
         write_cluster_data(first, bytes(entries))
+        if folder in stale_folders:
+            root += _entry(_name83(folder), 0x10, first, 0, deleted=True)
         root += _entry(_name83(folder), 0x10, first, 0)
     for name, data, deleted in root_items:
         cluster = allocate(len(data), not deleted) if data else 0

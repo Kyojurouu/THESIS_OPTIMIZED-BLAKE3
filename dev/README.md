@@ -52,7 +52,7 @@ unknown profile's bytes are consumed and an error is returned, so the stream sta
   completes (R1/R2 runs post none). The HTML/JSON report goes to the case Reports folder and is
   registered in Autopsy; one row per run is appended to the trials CSV
   (`%USERPROFILE%\BLAKE3_Trials\autopsy_trials.csv`, or `BLAKE3_TRIALS_CSV`), with completeness
-  (Eq. 12), digest agreement (Eq. 11), file and evidence times, throughput, run CPU (Eq. 5) and
+  (Eq. 14), digest agreement (Eq. 13), file and evidence times, throughput, run CPU (Eq. 5) and
   peak RSS.
 
 ## Build and install

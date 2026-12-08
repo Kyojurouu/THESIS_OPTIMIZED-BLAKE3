@@ -6,11 +6,6 @@ __pycache__/
 venv/
 *.egg-info/
 
-# Benchmark outputs
-artifacts/benchmark_results_*.csv
-artifacts/benchmark_dataset/
-artifacts/benchmark_dataset_small/
-
 # Dataset (large files - keep out of git)
 digital_evidence_dataset/*.mkv
 digital_evidence_dataset/*.mp4

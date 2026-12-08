@@ -884,8 +884,10 @@ def run_configuration_trials(
     runs first (Section 3.5). One untimed warm-up block loads the files into the
     file cache. Every digest must equal the reference digest, or the run aborts.
 
-    The execution time of a run is the wall time from the first request to the
-    last response for the whole file set (Eq. 2); throughput is Eq. 1; CPU is the
+    The execution time of a run is the sum of its timed requests over the whole
+    file set, each after an untimed warm-up read, with a batch's round trip
+    counted once: the Autopsy module's file_hashing_ms (Eq. 2). It excludes the
+    warm-up reads. Throughput is Eq. 1; CPU is the
     mean of every psutil sample of every request (Eq. 5); memory is the largest
     engine RSS sample (Eq. 6).
     """
@@ -1143,6 +1145,59 @@ def _float_or_none(value: Any) -> Optional[float]:
         return None
 
 
+DEFAULT_STREAM_CAP_TAG = "cap1048576"  # the module's default 1 MiB transfer cap
+
+
+def _excluded_run_reason(row: Dict[str, Any]) -> Optional[str]:
+    """Why a trials-CSV row is not a valid timed trial, or None.
+
+    * a tuning run (BLAKE3_BUFFER_TIERS or BLAKE3_STREAM_BUFFER_CAP changed):
+      not the Table 7 policy, so it must not be pooled with the trials;
+    * a run that needed an engine restart or re-sent a batch file by file: its
+      time includes the recovery, not only hashing.
+    Columns missing from older CSV files are treated as valid.
+    """
+    tiers = str(row.get("buffer_tiers", "") or "").strip()
+    if tiers and (not tiers.startswith("table7")
+                  or ("cap" in tiers and DEFAULT_STREAM_CAP_TAG not in tiers)):
+        return "tuning run (buffer setting %r, not Table 7 with the default transfer cap)" % tiers
+    restarts = _float_or_none(row.get("engine_restarts")) or 0
+    fallbacks = _float_or_none(row.get("batch_fallbacks")) or 0
+    if restarts > 0 or fallbacks > 0:
+        return ("recovery during the run (%d engine restart(s), %d batch re-send(s)); its time "
+                "includes the recovery" % (restarts, fallbacks))
+    return None
+
+
+def _consistency_warnings(image: str, rows: Sequence[Dict[str, Any]]) -> List[str]:
+    """Differences between the runs of one disk image that make times incomparable."""
+    warnings = []
+    checks = (
+        ("engine_sha256", "engine builds (engine_sha256)"),
+        ("module_version", "module versions"),
+        ("ingest_threads", "ingest thread counts"),
+        ("verification_passes", "verification settings"),
+        ("files_hashed", "numbers of files hashed (the runs did not hash the same files)"),
+        ("bytes_hashed", "numbers of bytes hashed"),
+    )
+    for column, label in checks:
+        by_value: Dict[str, int] = {}
+        for row in rows:
+            value = str(row.get(column, "") or "").strip()
+            if value:
+                by_value[value] = by_value.get(value, 0) + 1
+        if len(by_value) > 1:
+            shown = ", ".join("%s (%d runs)" % (value[:16], count)
+                              for value, count in sorted(by_value.items(), key=lambda kv: -kv[1]))
+            warnings.append("%s: the trials mix %d different %s: %s. Analyze one setting at a time."
+                            % (image, len(by_value), label, shown))
+    errors = [r for r in rows if (_float_or_none(r.get("files_error")) or 0) > 0]
+    if errors:
+        warnings.append("%s: %d run(s) had files that failed to hash (files_error > 0)."
+                        % (image, len(errors)))
+    return warnings
+
+
 def analyze_autopsy_trials(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     """Section 3.5 analysis of Autopsy trial rows, per disk image and timing scope.
 
@@ -1151,14 +1206,35 @@ def analyze_autopsy_trials(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     or Wilcoxon; Holm over the four comparisons; Eq. 3, 4, 12); R1/R2 are
     summarized as reference points. When a configuration has more than one row
     for the same trial block, the most recent row is used and a warning is added.
+
+    Rows that are not valid timed trials (tuning runs, runs with an engine
+    restart or batch re-send; see _excluded_run_reason) are left out and listed
+    in ``excluded_runs``; differences between the remaining runs of an image
+    (engine build, thread count, files hashed, ...) are reported as warnings.
     """
     images: Dict[str, List[Dict[str, Any]]] = {}
+    excluded: List[Dict[str, Any]] = []
     for row in rows:
+        block = row.get("trial_block")
+        measured = block not in (None, "") and _float_or_none(block) is not None and float(block) > 0
+        reason = _excluded_run_reason(row) if measured else None
+        if reason:
+            excluded.append({"data_source": row.get("data_source", ""),
+                             "configuration": row.get("configuration", ""),
+                             "trial_block": block, "timestamp_utc": row.get("timestamp_utc", ""),
+                             "reason": reason})
+            continue
         images.setdefault(str(row.get("data_source", "")), []).append(row)
     results: List[Dict[str, Any]] = []
     warnings: List[str] = []
+    if excluded:
+        warnings.append("%d run(s) left out as not valid timed trials (see excluded_runs)."
+                        % len(excluded))
     for image, image_rows in sorted(images.items()):
         image_result: Dict[str, Any] = {"data_source": image, "scopes": []}
+        warnings.extend(_consistency_warnings(image, [
+            r for r in image_rows
+            if _float_or_none(r.get("trial_block")) and float(r["trial_block"]) > 0]))
         bad_agreement = [r for r in image_rows
                          if _float_or_none(r.get("digest_agreement_percent")) not in (None, 100.0)]
         if bad_agreement:
@@ -1168,17 +1244,18 @@ def analyze_autopsy_trials(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
             by_config: Dict[str, Dict[int, Dict[str, Any]]] = {}
             for row in image_rows:
                 code = str(row.get("configuration", "")).upper()
-                block = row.get("trial_block")
+                number = _float_or_none(row.get("trial_block"))
                 # Trial block 0 marks a run that is not a measured trial.
-                if code not in AUTOPSY_CONFIGURATIONS or block in (None, "") or int(block) <= 0:
+                if code not in AUTOPSY_CONFIGURATIONS or number is None or number <= 0:
                     continue
                 if _float_or_none(row.get(metric)) is None:
                     continue
+                block = int(number)
                 slot = by_config.setdefault(code, {})
-                if int(block) in slot:
+                if block in slot:
                     warnings.append("%s %s: trial block %s recorded more than once; latest kept."
                                     % (image, code, block))
-                slot[int(block)] = row
+                slot[block] = row
             if not by_config:
                 continue
             secondary = dict(_AUTOPSY_SECONDARY)
@@ -1228,6 +1305,7 @@ def analyze_autopsy_trials(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "plan": STATISTICAL_PLAN,
         "data_sources": results,
+        "excluded_runs": excluded,
         "warnings": sorted(set(warnings)),
     }
 

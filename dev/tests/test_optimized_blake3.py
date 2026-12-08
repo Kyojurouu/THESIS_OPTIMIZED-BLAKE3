@@ -282,6 +282,68 @@ class TechniqueConfigTests(unittest.TestCase):
             self.assertEqual(module_table[code], expected, code)
         self.assertEqual(set(module_table), set(engine.TABLE8_BY_CODE))
 
+    def test_file_larger_than_free_memory_is_streamed_not_mapped(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "big.bin")
+            data = os.urandom(engine.MMAP_MIN_BYTES + 12345)
+            path.write_bytes(data)
+            expected = blake3.blake3(data).hexdigest()
+            with mock.patch.object(engine, "IO_MODE", "auto"),                     mock.patch.object(engine, "prefers_sequential_io", return_value=False):
+                with mock.patch.object(engine, "available_memory_bytes", return_value=1 << 40):
+                    mapped = engine.hash_file_config(path, "optimized", collect_metrics=False)
+                with mock.patch.object(engine, "available_memory_bytes", return_value=1024):
+                    streamed = engine.hash_file_config(path, "optimized", collect_metrics=False)
+            self.assertIn("mmap", mapped.io_strategy)
+            self.assertIn("background-read", streamed.io_strategy)
+            self.assertEqual(mapped.digest, expected)
+            self.assertEqual(streamed.digest, expected)
+
+    def test_cpu_feature_detection_is_fast(self):
+        import time
+        started = time.perf_counter()
+        engine._cpu_flags()
+        self.assertLess(time.perf_counter() - started, 0.5)
+
+    def test_unreadable_file_is_an_error_and_the_session_keeps_working(self):
+        """A read failure mid-file (e.g. a damaged file inside a disk image) must
+        not leave the engine waiting for the rest of the bytes."""
+
+        class Item:
+            inner_path = "/item"
+
+            def __init__(self, size: int, fail_at: int) -> None:
+                self.size, self.fail_at = size, fail_at
+
+            def open(self):
+                item = self
+
+                class Stream(io.RawIOBase):
+                    position = 0
+
+                    def readinto(self, buffer):
+                        if self.position >= item.fail_at:
+                            raise OSError("Read error")
+                        count = min(len(buffer), item.fail_at - self.position)
+                        buffer[:count] = b"\x07" * count
+                        self.position += count
+                        return count
+
+                return Stream()
+
+        good = Item(3000, 3000)
+        expected = blake3.blake3(b"\x07" * 3000).hexdigest()
+        with engine.EngineSession() as session:
+            for code in ("C0", "C2", "C4"):
+                configuration = engine.TABLE8_BY_CODE[code]
+                for bad in (Item(5000, 100), Item(engine.SMALL_FILE_LIMIT + 5, 3 << 20)):
+                    results = session.hash_set([good, bad, good], configuration)
+                    self.assertEqual([r["status"] for r in results], ["ok", "error", "ok"], code)
+                    self.assertEqual(results[0]["digest"], expected)
+                    self.assertEqual(results[2]["digest"], expected)
+                    self.assertTrue(results[1]["unreadable"])
+                    self.assertEqual(results[1]["digest"], "")
+
 
 class PipelineAndFallbackTests(unittest.TestCase):
     def test_pipelined_update_matches_reference(self):
@@ -443,19 +505,31 @@ class ScaleAndAdaptivityTests(unittest.TestCase):
         self.assertEqual(summary["logical_threads"], engine.logical_cpu_count())
         self.assertTrue(summary["cpu_model"])
 
-    def test_cache_warmup_skipped_when_data_exceeds_memory(self):
-        original = engine.available_memory_bytes
+    def test_cache_warmup_and_storage_bound_follow_memory(self):
+        from unittest import mock
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory, "a.bin")
             path.write_bytes(os.urandom(4096))
-            engine.available_memory_bytes = lambda: 1024  # pretend RAM is tiny
-            try:
-                report = engine.hash_paths([path, path], extra_algorithms=["blake3_standard"])
-            finally:
-                engine.available_memory_bytes = original
-        self.assertEqual(report["file_count"], 1)  # duplicate path removed
-        self.assertTrue(report["standard_comparison"]["cache_warmup"].startswith("skipped"))
-        self.assertTrue(report["files"][0]["matches_standard"])
+
+            def compare(available, total):
+                with mock.patch.object(engine, "available_memory_bytes", return_value=available), \
+                        mock.patch.object(engine, "total_memory_bytes", return_value=total):
+                    return engine.hash_paths([path, path], extra_algorithms=["blake3_standard"])
+
+            # Larger than free memory but within 8x RAM: still warmed (a fair
+            # start for both passes), and flagged as limited by the drive.
+            report = compare(available=1024, total=4096)
+            comparison = report["standard_comparison"]
+            self.assertEqual(report["file_count"], 1)  # duplicate path removed
+            self.assertFalse(comparison["cache_warmup"].startswith("skipped"))
+            self.assertTrue(comparison["storage_bound"])
+            self.assertTrue(report["files"][0]["matches_standard"])
+            # Far beyond the RAM: the extra read is skipped.
+            comparison = compare(available=100, total=100)["standard_comparison"]
+            self.assertTrue(comparison["cache_warmup"].startswith("skipped"))
+            # Fits in memory: warmed and not storage-bound.
+            comparison = compare(available=1 << 40, total=1 << 40)["standard_comparison"]
+            self.assertFalse(comparison["storage_bound"])
 
     def test_progress_messages_are_throttled_and_complete(self):
         messages = []
@@ -585,6 +659,28 @@ class HashPathsTests(unittest.TestCase):
         bad.write_text("not-a-hash  file.txt\n", encoding="utf-8")
         with self.assertRaises(ValueError):
             fh.parse_hash_list(bad)
+
+
+class HashListFormatTests(unittest.TestCase):
+    def test_round_trip_keeps_unusual_names_and_plain_lines_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image = str(Path(directory, "evidence.dd").resolve())
+            plain = str(Path(directory, "plain file.txt").resolve())
+            names = [plain,
+                     image + "::/vol2/odd\nname.txt",       # line break inside a name
+                     image + "::/vol2/trailing space.pdf ",  # name ending in a space
+                     image + "::/vol2/back\\slash\rcr.bin"]
+            report = {"files": [{"status": "ok", "blake3": "%064x" % i, "path": name}
+                                for i, name in enumerate(names)]}
+            list_path = Path(directory, "list.b3")
+            self.assertEqual(engine.write_hash_list(report, list_path), 4)
+            lines = list_path.read_text(encoding="utf-8").split("\n")
+            self.assertEqual(lines[0], "%064x  %s" % (0, plain))  # ordinary line: b3sum format
+            self.assertTrue(lines[1].startswith("\\"))           # escaped line
+            parsed = engine.parse_hash_list(list_path)
+            self.assertEqual([e["path"] for e in parsed["entries"]], names)
+            self.assertEqual([e["expected"] for e in parsed["entries"]],
+                             ["%064x" % i for i in range(4)])
 
 
 if __name__ == "__main__":

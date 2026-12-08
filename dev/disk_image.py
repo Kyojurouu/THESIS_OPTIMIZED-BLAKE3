@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
@@ -261,8 +262,15 @@ class DiskImage:
         self.path = str(Path(path).resolve())
         if not os.path.isfile(self.path):
             raise DiskImageError("image not found: %s" % self.path)
-        self._img, self.segments = _open_img(self.path)
-        self.size = int(self._img.get_size())
+        try:
+            self._img, self.segments = _open_img(self.path)
+            self.size = int(self._img.get_size())
+        except DiskImageError:
+            raise
+        except Exception as exc:  # truncated or damaged image, unreadable E01 segment, ...
+            detail = str(exc).split(". ")[0].strip() or type(exc).__name__  # libewf chains many lines
+            raise DiskImageError("could not open %s as a disk image (damaged or incomplete?): %s"
+                                 % (os.path.basename(self.path), detail)) from exc
         # (volume name, byte offset, FS_Info, file-system type name)
         self.file_systems: List[Tuple[str, int, Any, str]] = []
         self.notes: List[str] = []
@@ -303,54 +311,103 @@ class DiskImage:
     # file listing
     def entries(self, *, alternate_streams: bool = True,
                 skipped: Optional[Dict[str, int]] = None) -> Iterator[ImageEntry]:
-        """Every file of every file system, in directory order.
+        """Every file of every file system, sorted by path.
 
-        ``skipped`` (optional dict) receives counts of what was not listed.
+        Each folder is read once. When several directory entries point to the
+        same folder (for example a stale deleted entry left after the folder was
+        moved), its files are listed once, under the best path: an allocated
+        entry is preferred to a deleted one, then the shorter path. The extra
+        entries are counted in ``skipped`` (optional dict), with everything else
+        that was not listed.
         """
         counts = skipped if skipped is not None else {}
+
+        def count(reason: str) -> None:
+            counts[reason] = counts.get(reason, 0) + 1
+
+        def text(raw: Any) -> str:
+            return raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+
         for index, (volume, _offset, fs, _type) in enumerate(self.file_systems):
-            prefix = "/" + volume if volume else ""
-            seen: set = set()
-            stack: List[Tuple[Any, str]] = [(fs.open_dir(path="/"), prefix)]
-            while stack:
-                directory, parent = stack.pop()
-                children = []
+            root = int(fs.info.root_inum)
+            # Step 1: read every folder once; remember every entry that points to a folder.
+            refs: Dict[int, List[Tuple[int, str, bool]]] = {}   # folder -> (parent, name, allocated)
+            files: List[Tuple[int, str, ImageEntry, Any]] = []  # (parent folder, name, entry, item)
+            queue: "deque[Tuple[Any, int]]" = deque([(fs.open_dir(path="/"), root)])
+            visited = {root}
+            while queue:
+                directory, address = queue.popleft()
                 for item in directory:
                     name_info = item.info.name
-                    raw = name_info.name
-                    name = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+                    name = text(name_info.name)
                     if name in (".", ".."):
                         continue
                     meta = item.info.meta
-                    path = "%s/%s" % (parent, name)
                     if meta is None:
-                        counts["no metadata (content unrecoverable)"] = counts.get(
-                            "no metadata (content unrecoverable)", 0) + 1
+                        count("no metadata (content unrecoverable)")
                         continue
-                    kind_id = meta.type
-                    if kind_id in (pytsk3.TSK_FS_META_TYPE_DIR, pytsk3.TSK_FS_META_TYPE_VIRT_DIR):
-                        counts["directory"] = counts.get("directory", 0) + 1
-                        key = int(meta.addr)
-                        if key not in seen:
-                            seen.add(key)
+                    name_allocated = not int(name_info.flags) & int(pytsk3.TSK_FS_NAME_FLAG_UNALLOC)
+                    if meta.type in (pytsk3.TSK_FS_META_TYPE_DIR, pytsk3.TSK_FS_META_TYPE_VIRT_DIR):
+                        child = int(meta.addr)
+                        refs.setdefault(child, []).append((address, name, name_allocated))
+                        if child not in visited:
+                            visited.add(child)
                             try:
-                                children.append((item.as_directory(), path))
+                                queue.append((item.as_directory(), child))
                             except Exception:
-                                counts["unreadable directory"] = counts.get("unreadable directory", 0) + 1
+                                count("unreadable directory")
                         continue
-                    if kind_id not in (pytsk3.TSK_FS_META_TYPE_REG, pytsk3.TSK_FS_META_TYPE_VIRT):
-                        counts["other object (link, device, socket)"] = counts.get(
-                            "other object (link, device, socket)", 0) + 1
+                    if meta.type not in (pytsk3.TSK_FS_META_TYPE_REG, pytsk3.TSK_FS_META_TYPE_VIRT):
+                        count("other object (link, device, socket)")
                         continue
-                    allocated = not (int(name_info.flags) & int(pytsk3.TSK_FS_NAME_FLAG_UNALLOC)
-                                     or int(meta.flags) & int(pytsk3.TSK_FS_META_FLAG_UNALLOC))
-                    kind = ("metadata file" if kind_id == pytsk3.TSK_FS_META_TYPE_VIRT or name.startswith("$")
+                    allocated = name_allocated and not int(meta.flags) & int(pytsk3.TSK_FS_META_FLAG_UNALLOC)
+                    kind = ("metadata file" if meta.type == pytsk3.TSK_FS_META_TYPE_VIRT or name.startswith("$")
                             else "file" if allocated else "deleted file")
-                    yield ImageEntry(self, volume, path, name, int(meta.size), int(meta.addr),
-                                     None, None, allocated, kind, index)
-                    if alternate_streams:
-                        yield from self._alternate_streams(item, path, name, allocated, index, volume)
-                stack.extend(reversed(children))
+                    entry = ImageEntry(self, volume, "", name, int(meta.size), int(meta.addr),
+                                       None, None, allocated, kind, index)
+                    files.append((address, name, entry, item if alternate_streams else None))
+
+            # Step 2: one path per folder (allocated entry first, then the shortest path).
+            prefix = "/" + volume if volume else ""
+            paths: Dict[int, Optional[str]] = {root: prefix}
+
+            def resolve(folder: int, trail: frozenset = frozenset()) -> Optional[str]:
+                if folder in paths:
+                    return paths[folder]
+                if folder in trail:
+                    return None  # a loop of directory entries
+                options = []
+                for parent, name, ref_allocated in refs.get(folder, []):
+                    base = resolve(parent, trail | {folder})
+                    if base is not None:
+                        path = "%s/%s" % (base, name)
+                        options.append((not ref_allocated, path.count("/"), path))
+                best = min(options)[2] if options else None
+                # A failure inside a loop is only a failure along this trail (the
+                # folder may still be reachable another way), so only paths found
+                # and top-level failures are remembered.
+                if best is not None or not trail:
+                    paths[folder] = best
+                return best
+
+            for folder, folder_refs in refs.items():
+                count("directory")
+                if len(folder_refs) > 1:
+                    counts["duplicate folder entry (its files listed once)"] = counts.get(
+                        "duplicate folder entry (its files listed once)", 0) + len(folder_refs) - 1
+            listed: List[ImageEntry] = []
+            for parent, name, entry, item in files:
+                base = resolve(parent)
+                if base is None:
+                    count("unreachable folder")
+                    continue
+                entry.inner_path = "%s/%s" % (base, name)
+                listed.append(entry)
+                if item is not None:
+                    listed.extend(self._alternate_streams(item, entry.inner_path, name,
+                                                          entry.allocated, index, volume))
+            listed.sort(key=lambda e: e.inner_path.lower())
+            yield from listed
 
     def _alternate_streams(self, item: Any, path: str, name: str, allocated: bool,
                            index: int, volume: str) -> Iterator[ImageEntry]:
@@ -401,6 +458,15 @@ class DiskImage:
         self.close()
 
 
+def space_explanation(image_bytes: int, files_bytes: int) -> str:
+    """Why the files inside an image add up to less than the image size."""
+    share = 100.0 * files_bytes / image_bytes if image_bytes else 0.0
+    return ("The files inside total %.1f%% of the image. The rest of the image is free space, "
+            "file slack and file-system structures, which hold no files to hash (Autopsy shows "
+            "free space as unallocated space and does not hash it as files); the hash of the whole "
+            "image covers every byte." % share)
+
+
 def list_contents(path: os.PathLike[str] | str) -> Tuple["DiskImage", List[ImageEntry], Dict[str, int]]:
     """Open an image and list its files; the caller closes the returned image."""
     image = DiskImage(path)
@@ -434,7 +500,8 @@ def expand_inputs(paths: Sequence[os.PathLike[str] | str], *, open_images: bool 
                 image, entries, skipped = list_contents(candidate)
                 images.append(image)
                 summary = image.summary()
-                summary.update(files=len(entries), skipped=skipped)
+                summary.update(files=len(entries), skipped=skipped,
+                               files_bytes=sum(e.size for e in entries))
                 summaries.append(summary)
                 items.extend(entries)
             else:
@@ -537,7 +604,9 @@ def hash_image_contents(
         summary = image.summary()
         image.close()
     summary.update(files=len(records), ok=sum(1 for r in records if r["status"] == "ok"),
-                   skipped=skipped, engine=engine)
+                   files_bytes=sum(r["size_bytes"] for r in records), skipped=skipped, engine=engine,
+                   explanation=space_explanation(summary["size_bytes"],
+                                                 sum(r["size_bytes"] for r in records)))
     return {"image": summary, "files": records, "algorithms": algorithms}
 
 

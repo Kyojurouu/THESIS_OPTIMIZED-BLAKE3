@@ -212,7 +212,9 @@ def method_label(record: Dict[str, Any]) -> str:
     found = re.search(r"(\d+) threads", method)
     threads = found.group(1) if found else "?"
     if "background-read" in method:
-        reason = "HDD/network storage" if "sequential storage" in method else "mapping unavailable"
+        reason = ("HDD/network storage" if "sequential storage" in method else
+                  "larger than free memory" if "larger than free memory" in method else
+                  "mapping unavailable")
         return "Sequential reads (%s) · %s threads" % (reason, threads)
     if "mmap" in method:
         return "Memory-mapped · %s threads" % threads
@@ -983,11 +985,16 @@ class HashFilesTab(_Tab):
         if not selected:
             return
         self._paths = [p for p in self._paths if p not in selected]
+        # Removing a disk image also removes the rows of the files inside it.
+        selected |= {row for row in self._image_rows
+                     if row.split(disk_image.SEPARATOR, 1)[0] in selected}
         for iid in selected:
             self._path_set.discard(iid)
             self._sizes.pop(iid, None)
             self._shown.discard(iid)
-            self._table.delete(iid)
+            self._image_rows.discard(iid)
+            if self._table.exists(iid):
+                self._table.delete(iid)
         self._update_count()
 
     def _clear(self):
@@ -1083,7 +1090,11 @@ class HashFilesTab(_Tab):
                         comparison["files_compared"],
                         "was " + speed_phrase(comparison["speedup"]),
                         fmt_ms(comparison["optimized_seconds"] * 1000.0),
-                        fmt_ms(comparison["standard_seconds"] * 1000.0)),
+                        fmt_ms(comparison["standard_seconds"] * 1000.0))
+                    + (" The data is larger than the free memory, so both passes were limited by the "
+                       "drive's read speed (about %s MiB/s), not by hashing; the optimizations show when "
+                       "the data is read from memory." % comparison.get("storage_mib_s")
+                       if comparison.get("storage_bound") else ""),
                     "success")
             else:
                 self._compare_banner.show(
@@ -1123,12 +1134,14 @@ class HashFilesTab(_Tab):
             systems = ", ".join("%s %s" % (fs["type"], "" if fs["volume"].startswith("(") else fs["volume"])
                                 for fs in image["file_systems"]).replace(" ,", ",")
             skipped = image.get("skipped") or {}
-            parts.append("%s (%s): %d of %d files inside hashed%s" % (
+            parts.append("%s (%s): %d of %d files inside hashed — %s of files in a %s image%s." % (
                 name, systems.strip(), image["ok"], image["files"],
-                "; skipped " + ", ".join("%d %s" % (n, k) for k, n in sorted(skipped.items()))
+                format_size(image.get("files_bytes", 0)), format_size(image.get("size_bytes", 0)),
+                "; not listed: " + ", ".join("%d %s" % (n, k) for k, n in sorted(skipped.items()))
                 if skipped else ""))
-        self._images_banner.show("Disk images — " + "  ·  ".join(parts),
-                                 "danger" if failed else "info")
+        explanation = next((i.get("explanation") for i in images if i.get("explanation")), "")
+        self._images_banner.show("Disk images — " + "  ·  ".join(parts) + (
+            "\n" + explanation if explanation else ""), "danger" if failed else "info")
 
     def _cancelled(self):
         self.busy = False
@@ -1522,11 +1535,23 @@ class TechniqueBenchmarkTab(_Tab):
             return
         self.busy = True
 
+        already = {summary["image"] for summary in self._image_summaries}
+        chosen = [path for path in chosen if str(Path(path).resolve()) not in already]
+        if not chosen:
+            self.busy = False
+            self._progress.finish("Those disk images are already in the list.")
+            return
+
         def work(progress, cancel):
             opened = []
-            for number, path in enumerate(chosen):
-                progress("Reading the file systems of %s…" % os.path.basename(path), number / len(chosen))
-                opened.append(disk_image.list_contents(path))
+            try:
+                for number, path in enumerate(chosen):
+                    progress("Reading the file systems of %s…" % os.path.basename(path), number / len(chosen))
+                    opened.append(disk_image.list_contents(path))
+            except Exception:
+                for image, _entries, _skipped in opened:
+                    image.close()
+                raise
             return opened
 
         def done(opened):
@@ -1534,7 +1559,8 @@ class TechniqueBenchmarkTab(_Tab):
             for image, entries, skipped in opened:
                 self._images.append(image)
                 summary = image.summary()
-                summary.update(files=len(entries), skipped=skipped)
+                summary.update(files=len(entries), skipped=skipped,
+                               files_bytes=sum(e.size for e in entries))
                 self._image_summaries.append(summary)
                 self._add(entries)
             self._progress.finish("Added the files inside %d disk image(s)." % len(opened))
@@ -1585,7 +1611,13 @@ class TechniqueBenchmarkTab(_Tab):
             return
         codes = [code for code, var in self._config_vars.items() if var.get() or code == "C0"]
         files = list(self._files)
-        summaries = [dict(summary) for summary in self._image_summaries]
+        # Describe each image by the files of it still in the list (some may
+        # have been removed); images with none left are not reported.
+        summaries = []
+        for summary in self._image_summaries:
+            used = [f for f in files if not isinstance(f, str) and f.image.path == summary["image"]]
+            if used:
+                summaries.append(dict(summary, files=len(used), files_bytes=sum(f.size for f in used)))
         planned = planned_read_bytes([self._size(f) for f in files], trials, 1, len(codes))
         if planned > 200 * 1024 ** 3 and not messagebox.askyesno(
                 "Large evaluation", "This evaluation reads about %s in total. At 2 GB/s that takes about "
@@ -1650,10 +1682,12 @@ class TechniqueBenchmarkTab(_Tab):
                              "P = %.2f." % (code, amdahl["threads"], amdahl["parallel_fraction"]))
         exports = report["exports"]
         for image in report.get("disk_images") or []:
-            notes.append("Disk image %s: %s · %d files inside used" % (
-                os.path.basename(image["image"]),
-                ", ".join("%s %s" % (fs["type"], fs["volume"]) for fs in image["file_systems"]),
-                image["files"]))
+            notes.append("Disk image %s: %s · %d files inside used (%s of files in a %s image; the rest "
+                         "is free space with no files)" % (
+                             os.path.basename(image["image"]),
+                             ", ".join("%s %s" % (fs["type"], fs["volume"]) for fs in image["file_systems"]),
+                             image["files"], format_size(image.get("files_bytes", 0)),
+                             format_size(image.get("size_bytes", 0))))
         engine = report.get("engine") or {}
         if engine:
             notes.append("Engine: %s%s · SHA-256 %s" % (
@@ -1889,8 +1923,10 @@ class OverviewTab(_Tab):
               % describe_buffer_tiers())
              + (" Files of %s and above are read ahead: the next chunk is read while the current one "
                 "is hashed." % LIMIT_TEXT if READ_AHEAD else "")
-             + " Large local files are memory-mapped; data streamed to the engine (Autopsy, "
-               "Technique Evaluation) is %s." % describe_stream_transfer()),
+             + " Large local files are memory-mapped, or read sequentially on a background thread "
+               "on HDD/network storage and when the file is larger than the free memory; data "
+               "streamed to the engine (Autopsy, Technique Evaluation) is %s."
+             % describe_stream_transfer()),
             ("▦", "Batching small files",
              "Files below %s are sent to the hashing engine up to %d per request, so one request "
              "serves many files. Each file still gets its own digest." % (LIMIT_TEXT, BATCH_WINDOW)),

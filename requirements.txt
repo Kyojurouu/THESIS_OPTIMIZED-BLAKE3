@@ -1,13 +1,16 @@
 # Optimized BLAKE3 — Forensic Hashing Toolkit
-# Python 3.10+ required (Tkinter included with the standard Windows installer)
+# Python 3.10+ required (the thesis build uses Python 3.14; Tkinter is included
+# with the standard Windows installer)
 
-# Core hashing engine (official Rust/C backend with runtime SIMD dispatch)
-blake3>=1.0.0
+# Core hashing engine (official Rust/C backend with runtime SIMD dispatch).
+# Pinned to the versions in the thesis (Table 5) and in dev/requirements.txt,
+# so the app and optimized_blake3_hasher.exe run the same library versions.
+blake3==1.0.8
 
 # Process-tree CPU time and memory (RSS) measurement
-psutil>=5.9.0
+psutil==7.2.2
 
-# Optional: richer SIMD capability reporting (Windows API fallback is built in)
+# Optional: SIMD capability reporting on non-Windows systems (Windows asks the OS)
 py-cpuinfo>=9.0.0
 
 # Disk images: hash the files inside raw/split/E01 images (The Sleuth Kit, libewf).

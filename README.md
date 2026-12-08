@@ -65,11 +65,14 @@ The analysis reports, per disk image and separately for the readable files and t
 evidence source: mean, SD, 95 % CI (t critical value) and CV of each configuration (Eq. 7–10);
 C1–C4 against C0 on trials paired by block, with Shapiro–Wilk on the paired differences, then a
 paired t-test (normal) or Wilcoxon signed-rank test, Holm correction over the four comparisons,
-speedup and percent reduction (Eq. 3–4), effect size d (Eq. 18) and the parallel portion implied
-by Amdahl's Law (Eq. 17). Runs with trial block 0 are excluded.
+speedup and percent reduction (Eq. 3–4), effect size d_z (Eq. 12) and the parallel portion implied
+by Amdahl's Law (Eq. 11). Runs with trial block 0 are excluded, and so are tuning runs
+(buffer settings other than Table 7) and runs that needed an engine restart or a batch re-send
+(listed under `excluded_runs`); the analysis warns when the runs of an image mix engine builds,
+thread counts or numbers of files hashed.
 
 Verification passes (baseline BLAKE3, MD5, SHA-256 in separate full passes after hashing) give
-digest agreement (Eq. 11); completeness (Eq. 12) compares the files reported with the readable
+digest agreement (Eq. 13); completeness (Eq. 14) compares the files reported with the readable
 files of the data source in the case database. Turning the passes off in the settings shortens
 timing trials; they never change the timed hashing pass.
 
@@ -82,9 +85,9 @@ python blake3_validation.py --output verification.json
 
 V1–V3 are supporting correctness checks (official vectors, an independent pure-Python BLAKE3,
 consistency across every buffer, thread count, configuration and engine profile). H1–H4 are the
-Section 3.5 tests, computed through the optimized engine: collisions among 10,000 digests (Eq. 15),
-avalanche over 1,000 random inputs with one bit flipped (Eq. 13), chi-square of the digest byte
-values (Eq. 14) and ten repetitions per input (Eq. 16). They are supporting observations, not a
+Section 3.5 tests, computed through the optimized engine: collisions among 10,000 digests (Eq. 17),
+avalanche over 1,000 random inputs with one bit flipped (Eq. 15), chi-square of the digest byte
+values (Eq. 16) and ten repetitions per input (Eq. 18). They are supporting observations, not a
 cryptographic audit.
 
 ## Standalone application (supplementary)

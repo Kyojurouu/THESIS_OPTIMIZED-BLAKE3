@@ -6,8 +6,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import blake3
-
 import benchmark_blake3 as bench
 
 metrics = bench  # formulas and statistics live in benchmark_blake3
@@ -263,6 +261,30 @@ class AutopsyTrialAnalysisTests(unittest.TestCase):
         self.assertEqual(evidence["metric"], "evidence_ms")
         rows = bench.autopsy_summary_rows(analysis)
         self.assertEqual(len(rows), 14)
+        self.assertEqual(analysis["excluded_runs"], [])
+
+    def test_invalid_runs_are_left_out_and_mixed_settings_are_reported(self):
+        rows = self.rows()
+        for row in rows:
+            row.update(buffer_tiers="table7 cap1048576", engine_restarts=0, batch_fallbacks=0,
+                       engine_sha256="a" * 64, files_hashed=500)
+        # A tuning run and a run that restarted the engine, for blocks already measured.
+        tuning = dict(rows[0], buffer_tiers="65536 65536 65536 65536 65536 65536 cap1048576",
+                      file_hashing_ms=1.0)
+        restarted = dict(rows[4], engine_restarts=1, file_hashing_ms=1.0)
+        rows += [tuning, restarted]
+        rows[10]["engine_sha256"] = "b" * 64  # one run on another engine build
+        analysis = bench.analyze_autopsy_trials(rows)
+        reasons = [run["reason"] for run in analysis["excluded_runs"]]
+        self.assertEqual(len(reasons), 2)
+        self.assertTrue(reasons[0].startswith("tuning run"))
+        self.assertTrue(reasons[1].startswith("recovery during the run"))
+        scope = analysis["data_sources"][0]["scopes"][0]
+        # The excluded rows did not replace the valid ones (1.0 ms would dominate).
+        self.assertGreater(scope["configurations"]["C0"]["execution_time_ms"]["minimum"], 50)
+        self.assertGreater(scope["configurations"]["C4"]["execution_time_ms"]["minimum"], 50)
+        self.assertTrue(any("engine builds" in w for w in analysis["warnings"]))
+        self.assertFalse(any("files hashed" in w for w in analysis["warnings"]))
 
 
 if __name__ == "__main__":

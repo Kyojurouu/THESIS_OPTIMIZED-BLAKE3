@@ -464,26 +464,28 @@ def select_policy(
 
 
 def _cpu_flags() -> set[str]:
+    # Windows answers directly and instantly (PF_AVX/AVX2/AVX512F_INSTRUCTIONS_
+    # AVAILABLE = 39/40/41). py-cpuinfo starts a helper process and took ~1.8 s,
+    # which landed inside the first timed hash of a session.
+    if os.name == "nt":
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            feature_ids = {"avx": 39, "avx2": 40, "avx512f": 41}
+            flags = {
+                name
+                for name, feature_id in feature_ids.items()
+                if kernel32.IsProcessorFeaturePresent(feature_id)
+            }
+            if flags:
+                return flags
+        except Exception:
+            pass
     try:
         import cpuinfo  # type: ignore
 
         return {str(flag).lower() for flag in cpuinfo.get_cpu_info().get("flags", [])}
     except Exception:
-        pass
-
-    # Windows exposes the capabilities needed for a conservative display label.
-    if os.name == "nt":
-        try:
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            feature_ids = {"avx": 39, "avx2": 40, "avx512f": 41}
-            return {
-                name
-                for name, feature_id in feature_ids.items()
-                if kernel32.IsProcessorFeaturePresent(feature_id)
-            }
-        except Exception:
-            return set()
-    return set()
+        return set()
 
 
 @functools.lru_cache(maxsize=1)
@@ -617,6 +619,24 @@ def prefers_sequential_io(path: os.PathLike[str] | str) -> bool:
         return bool(storage_profile(path)["sequential_preferred"])
     except Exception:
         return False
+
+
+def prefers_streaming(path: os.PathLike[str] | str, size_bytes: int) -> bool:
+    """True when a large file should be streamed with background reads, not mapped.
+
+    Streaming is used on sequential storage (HDD, network) and for a file larger
+    than the available memory: such a file cannot stay in the cache, every
+    mapped page is then a page fault served from storage, and measured on a
+    3.73 GiB image with 3 GiB free, mapping was ~30% slower than the plain
+    1 MiB reads of Standard BLAKE3, while streaming matched or beat them.
+    Files that fit in memory keep the memory-mapped path.
+    """
+    if prefers_sequential_io(path):
+        return True
+    if IO_MODE == "mmap":
+        return False
+    available = available_memory_bytes()
+    return available is not None and int(size_bytes) > available
 
 
 @functools.lru_cache(maxsize=1)
@@ -1187,9 +1207,10 @@ def hash_file(
     policy = select_policy(
         size_bytes, threads=threads, allow_mmap=allow_mmap, workload=workload
     )
-    if policy.use_mmap and prefers_sequential_io(file_path):
+    if policy.use_mmap and prefers_streaming(file_path, size_bytes):
+        reason = "sequential storage" if prefers_sequential_io(file_path) else "larger than free memory"
         policy = replace(policy, use_mmap=False,
-                         strategy="background-read-native-tree-parallel (sequential storage)")
+                         strategy="background-read-native-tree-parallel (%s)" % reason)
     return _hash_file_with_policy(
         file_path, policy, collect_metrics=collect_metrics, progress=progress, cancel=cancel,
     )
@@ -1398,7 +1419,7 @@ def policy_for_config(
     elif use_mmap:
         buffer_part = "adaptive-buffer(mmap windows)"
     else:
-        buffer_part = "adaptive-buffer(background-read, sequential storage)"
+        buffer_part = "adaptive-buffer(background-read)"
     parts = [buffer_part, "multithread" if max_threads > 1 else "single-thread"]
     return HashPolicy(chunk, max_threads, use_mmap, "+".join(parts), pipelined=large)
 
@@ -1416,7 +1437,8 @@ def hash_file_config(
     """Hash a file with one named factorial configuration.
 
     Large files are memory-mapped on SSD/NVMe storage and streamed with
-    background reads on spinning disks or network shares (see storage_profile).
+    background reads on spinning disks, network shares, or when the file is
+    larger than the available memory (see prefers_streaming).
     ``allow_mmap=False`` forces the background-read path (used to verify it).
     """
     if isinstance(config, str):
@@ -1424,8 +1446,15 @@ def hash_file_config(
     file_path = Path(path)
     size_bytes = int(file_path.stat().st_size)
     sequential = (not allow_mmap) or (
-        config.adaptive_buffer and size_bytes >= MMAP_MIN_BYTES and prefers_sequential_io(file_path))
+        config.adaptive_buffer and size_bytes >= MMAP_MIN_BYTES and prefers_streaming(file_path, size_bytes))
     policy = policy_for_config(config, size_bytes, threads=threads, sequential_storage=sequential)
+    if policy.pipelined and not policy.use_mmap:
+        # Say why the file was streamed instead of mapped (shown by the app).
+        reason = ("mapping disabled" if not allow_mmap else
+                  "sequential storage" if prefers_sequential_io(file_path) else
+                  "larger than free memory")
+        policy = replace(policy, strategy=policy.strategy.replace(
+            "background-read", "background-read, " + reason))
     return _hash_file_with_policy(
         file_path, policy, collect_metrics=collect_metrics, profile=config.key,
         simd_tier=detected_simd_tier() + " (held constant)", progress=progress, cancel=cancel,
@@ -1810,25 +1839,53 @@ class EngineSession:
             except OSError:
                 pass
 
-    def _write_file(self, path: str, size: int, adaptive: bool) -> None:
+    def _write_file(self, path: str, size: int, adaptive: bool) -> Optional[str]:
+        """Send one file's bytes; returns None, or why they could not all be read."""
         chunk = transfer_buffer(size, adaptive)
         if READ_AHEAD and adaptive and size >= SMALL_FILE_LIMIT:
-            self._write_file_read_ahead(path, size, chunk)
-            return
+            return self._write_file_read_ahead(path, size, chunk)
         buffer = self._buffers.get(chunk)
         if buffer is None:
             buffer = self._buffers[chunk] = bytearray(max(1, chunk))
         view = memoryview(buffer)
         remaining = size
-        with _open_source(path) as source:
-            while remaining:
-                count = source.readinto(view[:min(chunk, remaining)])
-                if not count:
-                    raise IOError("short read: %s changed while it was being sent" % path)
-                self.process.stdin.write(view[:count])
-                remaining -= count
+        error = None
+        try:
+            with _open_source(path) as source:
+                while remaining:
+                    count = source.readinto(view[:min(chunk, remaining)])
+                    if not count:
+                        error = "short read: expected %d bytes, received %d" % (size, size - remaining)
+                        break
+                    self.process.stdin.write(view[:count])
+                    remaining -= count
+        except (OSError, ValueError) as exc:
+            error = "read failed after %d of %d bytes: %s" % (size - remaining, size, exc)
+        if error:
+            self._pad(remaining)
+        return error
 
-    def _write_file_read_ahead(self, path: str, size: int, chunk: int) -> None:
+    def _pad(self, remaining: int) -> None:
+        """Send zeros for bytes that could not be read, so the stream stays in step.
+
+        The request header already told the engine the size; without the rest
+        of the bytes it would wait forever (module: _Sidecar._pad). The result
+        of a padded request is discarded and reported as an error.
+        """
+        zeros = bytes(min(remaining, FIXED_BUFFER_BYTES))
+        while remaining > 0:
+            count = min(remaining, len(zeros))
+            self.process.stdin.write(zeros[:count])
+            remaining -= count
+
+    @staticmethod
+    def _unreadable(result: Dict[str, Any], error: Optional[str]) -> Dict[str, Any]:
+        """Replace the result of a padded request: its digest is not the file's."""
+        if not error:
+            return result
+        return {"status": "error", "message": error, "digest": "", "unreadable": True}
+
+    def _write_file_read_ahead(self, path: str, size: int, chunk: int) -> Optional[str]:
         """Mirror of the Autopsy module's _Sidecar._send_read_ahead."""
         free: "queue.Queue[Optional[bytearray]]" = queue.Queue()
         full: "queue.Queue[Tuple[str, Any, int]]" = queue.Queue()
@@ -1855,21 +1912,28 @@ class EngineSession:
         worker = threading.Thread(target=reader, daemon=True)
         worker.start()
         sent = 0
+        error = None
         try:
             while True:
                 kind, item, count = full.get()
                 if kind == "end":
                     break
                 if kind == "error":
-                    raise item
+                    if not isinstance(item, (OSError, ValueError)):
+                        raise item
+                    error = "read failed after %d of %d bytes: %s" % (sent, size, item)
+                    break
                 self.process.stdin.write(memoryview(item)[:count])
                 sent += count
                 free.put(item)
         finally:
             free.put(None)
             worker.join(timeout=5)
-        if sent != size:
-            raise IOError("short read: %s changed while it was being sent" % path)
+        if error is None and sent != size:
+            error = "short read: expected %d bytes, received %d" % (size, sent)
+        if error:
+            self._pad(size - sent)
+        return error
 
     def _read_result(self) -> Dict[str, Any]:
         line = self._results.readline()
@@ -1886,18 +1950,17 @@ class EngineSession:
     def hash_file(self, path: str, profile: str, adaptive: bool) -> Dict[str, Any]:
         size = _source_size(path)
         self.process.stdin.write(json.dumps({"size": size, "profile": profile}).encode("ascii") + b"\n")
-        self._write_file(path, size, adaptive)
+        error = self._write_file(path, size, adaptive)
         self.process.stdin.flush()
-        return self._read_result()
+        return self._unreadable(self._read_result(), error)
 
     def hash_batch(self, paths: Sequence[str], profile: str, adaptive: bool) -> List[Dict[str, Any]]:
         sizes = [_source_size(p) for p in paths]
         header = {"batch": len(paths), "requests": [{"size": s, "profile": profile} for s in sizes]}
         self.process.stdin.write(json.dumps(header).encode("ascii") + b"\n")
-        for path, size in zip(paths, sizes):
-            self._write_file(path, size, adaptive)
+        errors = [self._write_file(path, size, adaptive) for path, size in zip(paths, sizes)]
         self.process.stdin.flush()
-        return [self._read_result() for _ in paths]
+        return [self._unreadable(self._read_result(), error) for error in errors]
 
     def hash_set(self, paths: Sequence[str], configuration: Dict[str, Any]) -> List[Dict[str, Any]]:
         """Hash every file the way the Autopsy module does under ``configuration``.
@@ -2161,10 +2224,17 @@ def hash_paths(
     readable = [p for p in items if records[p]["status"] == "pending"]
     total_bytes = sum(records[p]["size_bytes"] for p in readable)
     compare_standard = "blake3_standard" in extras
-    # Warming the cache only helps if the data fits in memory; for data larger
-    # than available RAM (e.g. a 1 TB image) both passes read from storage anyway.
+    # An untimed read first puts both timed passes in the same state: each then
+    # follows a full read. Without it the first (Optimized) pass reads cold while
+    # the second (Standard) pass finds part of the data still cached. This holds
+    # even for data larger than free memory (measured on a 3.73 GiB image with
+    # 3 GiB free: the second pass gained up to 0.5 s). It is skipped only for data
+    # far beyond the RAM (over 8x), where the cached share is too small to matter
+    # and an extra full read would only cost time.
     available = available_memory_bytes()
-    warm_cache = compare_standard and (available is None or total_bytes <= available // 2)
+    memory = total_memory_bytes()
+    storage_bound = available is not None and total_bytes > available // 2
+    warm_cache = compare_standard and (memory is None or total_bytes <= 8 * memory)
     passes = 1 + len(extras) + (1 if warm_cache else 0)
     job = _JobProgress(progress, total_bytes * passes)
     done = [0]
@@ -2195,6 +2265,7 @@ def hash_paths(
 
     small = [p for p in readable if records[p]["size_bytes"] < SMALL_FILE_LIMIT]
     large = [p for p in readable if records[p]["size_bytes"] >= SMALL_FILE_LIMIT]
+    detected_simd_tier()  # one-time host detection, kept outside the timed pass
     started = time.perf_counter()
 
     small_bytes = sum(records[p]["size_bytes"] for p in small)
@@ -2300,12 +2371,16 @@ def hash_paths(
             "optimized_seconds": round(blake3_seconds, 4),
             "standard_seconds": standard_s,
             "speedup": round(standard_s / blake3_seconds, 3) if blake3_seconds > 0 else None,
-            "cache_warmup": ("untimed warm-up read first; both passes start from the cache"
-                             if warm_cache else
-                             "skipped: data larger than available memory, so both passes read "
-                             "from storage"),
+            "cache_warmup": ("untimed warm-up read first, so both passes start from the same "
+                             "cache state" if warm_cache else
+                             "skipped: data more than 8x the memory, so both passes read from storage"),
             "note": "Single-pass comparison. Controlled, repeated measurements are available in "
                     "Technique Evaluation.",
+            # Data larger than free memory: both passes wait on storage, so the
+            # times show the drive's read speed more than the hashing techniques.
+            "storage_bound": storage_bound,
+            "storage_mib_s": (round(hashed_bytes / MIB / max(blake3_seconds, standard_s), 1)
+                              if storage_bound and max(blake3_seconds, standard_s) > 0 else None),
         }
     return {
         "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -2342,14 +2417,40 @@ def hash_paths(
 
 def write_hash_list(report: Dict[str, Any], path: os.PathLike[str] | str,
                     algorithm: str = "blake3") -> int:
-    """Write ``<digest>  <absolute path>`` lines; returns the number of entries."""
+    """Write ``<digest>  <absolute path>`` lines; returns the number of entries.
+
+    A path containing a line break (possible for names inside disk images) is
+    written the b3sum/sha256sum way: the line starts with a backslash and the
+    path's backslashes and line breaks are escaped. Other lines are unchanged.
+    """
     lines = [
-        "%s  %s" % (record[algorithm], record["path"])
+        _hash_list_line(record[algorithm], record["path"])
         for record in report["files"]
         if record["status"] == "ok" and record.get(algorithm)
     ]
     Path(path).write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
     return len(lines)
+
+
+def _hash_list_line(digest: str, path: str) -> str:
+    if "\n" not in path and "\r" not in path:
+        return "%s  %s" % (digest, path)
+    escaped = path.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+    return "\\%s  %s" % (digest, escaped)
+
+
+def _unescape_hash_list_path(text: str) -> str:
+    out, index = [], 0
+    while index < len(text):
+        char = text[index]
+        if char == "\\" and index + 1 < len(text):
+            following = text[index + 1]
+            out.append({"n": "\n", "r": "\r", "\\": "\\"}.get(following, "\\" + following))
+            index += 2
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
 
 
 def write_hash_report(report: Dict[str, Any], folder: os.PathLike[str] | str, stem: str) -> Dict[str, str]:
@@ -2381,14 +2482,23 @@ def parse_hash_list(path: os.PathLike[str] | str) -> Dict[str, Any]:
     list_path = Path(path)
     algorithm = LIST_EXTENSIONS.get(list_path.suffix.lower())
     entries = []
-    for number, raw in enumerate(list_path.read_text(encoding="utf-8-sig").splitlines(), 1):
-        line = raw.strip()
-        if not line or line.startswith("#"):
+    # Split on line feeds only: a path may legitimately contain other characters
+    # that str.splitlines() treats as line breaks.
+    for number, raw in enumerate(list_path.read_text(encoding="utf-8-sig").split("\n"), 1):
+        line = raw[:-1] if raw.endswith("\r") else raw
+        if not line.strip() or line.lstrip().startswith("#"):
             continue
-        parts = line.split(None, 1)
+        escaped = line.startswith("\\")
+        parts = (line[1:] if escaped else line).lstrip().split(None, 1)
         if len(parts) != 2:
             raise ValueError("line %d is not '<digest>  <path>'" % number)
-        digest, file_part = parts[0].lower(), parts[1].lstrip("*").strip()
+        # Keep the path exactly (names may end in spaces); drop only the
+        # optional binary-mode marker.
+        digest, file_part = parts[0].lower(), parts[1]
+        if file_part.startswith("*"):
+            file_part = file_part[1:]
+        if escaped:
+            file_part = _unescape_hash_list_path(file_part)
         try:
             int(digest, 16)
         except ValueError:

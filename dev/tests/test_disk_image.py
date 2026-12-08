@@ -230,5 +230,65 @@ class DiskImageTests(unittest.TestCase):
                         self.assertEqual(a.get(key), b.get(key), (configuration["code"], key))
 
 
+    def test_moved_folder_listed_once_under_its_real_path(self):
+        """A stale deleted entry pointing to a live folder (as on NIST's RM#1.dd)."""
+        image_path = Path(self.temp.name) / "moved.dd"
+        image_path.write_bytes(fat_image.build_fat16(self.files, stale_folders=["DOCS"]))
+        image, entries, skipped = self.listing(image_path)
+        paths = [e.inner_path for e in entries]
+        self.assertIn("/DOCS/REPORT.PDF", paths)                      # the allocated path wins
+        self.assertFalse(any(p.startswith("/_OCS/") for p in paths))  # not the deleted entry
+        self.assertEqual(len([p for p in paths if p.endswith("/REPORT.PDF")]), 1)
+        # On FAT, TSK gives the stale entry its own address and lists nothing under it,
+        # so there is no duplicate to count; on exFAT (RM#1.dd) the address is shared
+        # and the duplicate is counted under "duplicate folder entry".
+
+    def test_summary_explains_files_versus_image_size(self):
+        result = disk_image.hash_image_contents(self.raw)
+        summary = result["image"]
+        self.assertEqual(summary["files_bytes"], sum(r["size_bytes"] for r in result["files"]))
+        self.assertLess(summary["files_bytes"], summary["size_bytes"])
+        self.assertIn("free space", summary["explanation"])
+
+
+@unittest.skipUnless(HAVE_TSK, "pytsk3 is not installed")
+class FolderPathTests(unittest.TestCase):
+    """Path choice on a stand-in file system (no image needed)."""
+
+    @staticmethod
+    def _image(tree, root=2):
+        tsk = disk_image.pytsk3
+        DIR, REG = tsk.TSK_FS_META_TYPE_DIR, tsk.TSK_FS_META_TYPE_REG
+        UNALLOC = int(tsk.TSK_FS_NAME_FLAG_UNALLOC)
+
+        def item(name, addr, kind, deleted=False):
+            info = types.SimpleNamespace(
+                name=types.SimpleNamespace(name=name.encode(), flags=UNALLOC if deleted else 0),
+                meta=types.SimpleNamespace(type=kind, addr=addr, flags=0, size=10))
+            return types.SimpleNamespace(info=info, as_directory=lambda: listing(addr))
+
+        def listing(addr):
+            return [item(*child) for child in tree.get(addr, [])]
+
+        fs = types.SimpleNamespace(info=types.SimpleNamespace(root_inum=root),
+                                   open_dir=lambda path="/": listing(root))
+        image = disk_image.DiskImage.__new__(disk_image.DiskImage)
+        image.file_systems = [("", 0, fs, "TEST")]
+        return image, DIR, REG
+
+    def test_stale_entry_pointing_back_to_a_parent_keeps_its_children(self):
+        # /A/E.TXT and /A/B/F.TXT, plus a deleted entry inside B that points back at A (a loop).
+        tree = {}
+        image, DIR, REG = self._image(tree)
+        tree.update({2: [("A", 3, DIR)],
+                     3: [("B", 4, DIR), ("E.TXT", 8, REG)],
+                     4: [("_OLD", 3, DIR, True), ("F.TXT", 9, REG)]})
+        skipped = {}
+        paths = [e.inner_path for e in image.entries(alternate_streams=False, skipped=skipped)]
+        self.assertEqual(paths, ["/A/B/F.TXT", "/A/E.TXT"])
+        self.assertNotIn("unreachable folder", skipped)
+        self.assertEqual(skipped.get("duplicate folder entry (its files listed once)"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
