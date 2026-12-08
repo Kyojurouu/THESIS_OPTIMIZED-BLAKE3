@@ -26,6 +26,7 @@ content bytes, the same value Autopsy's module produces for that file.
 from __future__ import annotations
 
 import os
+import time
 import re
 from collections import deque
 from dataclasses import dataclass, field
@@ -527,8 +528,12 @@ def hash_image_contents(
     progress: ProgressCallback = None,
     cancel: Any = None,
     session: Any = None,
+    only: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Hash every file inside one disk image with the engine, as the Autopsy module does.
+
+    ``only``: hash just these files (their virtual paths, as in the records); used to time the
+    algorithms on a sample that fits in memory.
 
     Optimized BLAKE3 uses configuration C4 (adaptive buffer, batching of files
     below 32 MiB, physical-core threads from 32 MiB); the optional extras use
@@ -538,6 +543,9 @@ def hash_image_contents(
     from optimized_blake3 import (EngineSession, OperationCancelled, TABLE8_BY_CODE)
 
     image, entries, skipped = list_contents(image_path)
+    if only is not None:
+        wanted = set(only)
+        entries = [e for e in entries if e.path in wanted]
     own_session = session is None
     session = session or EngineSession()
     extras = [a for a in extra_algorithms if ALGORITHM_CONFIGURATIONS.get(a)]
@@ -552,8 +560,25 @@ def hash_image_contents(
             "elapsed_ms": None, "method": "", "inside_image": image.path,
             "inner_path": entry.inner_path, "kind": entry.kind, "allocated": entry.allocated,
         })
+    algorithm_seconds: Dict[str, float] = {}
     try:
+        if extras:
+            # Untimed read of every file first, so each timed pass starts from the same
+            # cache state (as hash_paths does); skipped when the files cannot fit in memory.
+            from optimized_blake3 import available_memory_bytes
+            free = available_memory_bytes()
+            if free is None or sum(e.size for e in entries) <= free // 2:
+                for entry in entries:
+                    if cancel is not None and cancel.is_set():
+                        raise OperationCancelled("hashing cancelled by user")
+                    try:
+                        with entry.open() as stream:
+                            while stream.read(8 * 1024 * 1024):
+                                pass
+                    except Exception:
+                        pass
         for algorithm in algorithms:
+            pass_started = time.perf_counter()
             configuration = TABLE8_BY_CODE[ALGORITHM_CONFIGURATIONS[algorithm]]
             label = configuration["label"]
             pending = [i for i, r in enumerate(records) if r["status"] in ("pending", "ok")]
@@ -597,6 +622,7 @@ def hash_image_contents(
                     progress("%s · %s: %d of %d files" % (os.path.basename(image.path), label,
                                                          min(start + 64, len(pending)), len(pending)),
                              min(1.0, done / total))
+            algorithm_seconds[algorithm] = round(time.perf_counter() - pass_started, 4)
         engine = dict(session.engine_info)
     finally:
         if own_session:
@@ -605,9 +631,11 @@ def hash_image_contents(
         image.close()
     summary.update(files=len(records), ok=sum(1 for r in records if r["status"] == "ok"),
                    files_bytes=sum(r["size_bytes"] for r in records), skipped=skipped, engine=engine,
+                   algorithm_seconds=algorithm_seconds,
                    explanation=space_explanation(summary["size_bytes"],
                                                  sum(r["size_bytes"] for r in records)))
-    return {"image": summary, "files": records, "algorithms": algorithms}
+    return {"image": summary, "files": records, "algorithms": algorithms,
+            "algorithm_seconds": algorithm_seconds}
 
 
 def hash_with_image_contents(
@@ -656,6 +684,9 @@ def hash_with_image_contents(
             continue
         report["files"].extend(contents["files"])
         report["disk_images"].append(contents["image"])
+        totals = report.setdefault("image_algorithm_seconds", {})
+        for algorithm, seconds in contents.get("algorithm_seconds", {}).items():
+            totals[algorithm] = round(totals.get(algorithm, 0.0) + seconds, 4)
     report["image_contents_seconds"] = round(_time.perf_counter() - started, 4)
     files = report["files"]
     report["file_count"] = len(files)

@@ -444,12 +444,16 @@ class AutopsyModuleFlowTests(unittest.TestCase):
         reports = sorted(self.reports.glob("BLAKE3_Hash_Report_*.html"))
         self.assertGreaterEqual(len(reports), 7)
         texts = [p.read_text(encoding="utf-8") for p in reports]
-        for label in ("C0 Baseline BLAKE3", "C2 Batching only", "C4 Full optimized implementation",
-                      "R1 MD5 (reference)"):
+        for label in ("Baseline BLAKE3", "Batching only", "Full optimized BLAKE3 implementation",
+                      "MD5 (reference)"):
             self.assertTrue(any(label in text for text in texts), label)
         for text in texts:
             self.assertNotIn("SHA-1", text)
-            self.assertIn("Report completeness (Eq. 14)", text)
+            self.assertIn("Report completeness", text)
+            # Plain-language report: no internal configuration codes or
+            # thesis equation references.
+            self.assertNotIn("Eq. ", text)
+            self.assertNotIn("C4 Full", text)
 
     def test_trials_csv_feeds_the_statistical_analysis(self):
         import benchmark_blake3

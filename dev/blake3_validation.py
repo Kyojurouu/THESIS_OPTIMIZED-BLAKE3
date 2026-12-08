@@ -666,8 +666,13 @@ def run_validation(
     distribution_digests: int = DISTRIBUTION_DIGESTS,
     repetitions: int = REPETITIONS,
     progress: ProgressCallback = None,
+    include_cross_check: bool = True,
 ) -> Dict[str, Any]:
     """Supporting correctness checks (V1–V3) and the hash-behaviour tests (H1–H4).
+
+    ``include_cross_check=False`` leaves out V2 (the comparison with the
+    pure-Python reference implementation); the standalone application runs the
+    checks without it.
 
     ``path`` (optional) is used only by the configuration-consistency check V3;
     H1–H4 use seeded random inputs, as specified in Section 3.5.
@@ -679,8 +684,10 @@ def run_validation(
     started = time.perf_counter()
     report("V1 official test vectors…", 0.02)
     vectors = official_test_vectors()
-    report("V2 cross-implementation check…", 0.10)
-    cross = reference_cross_check()
+    cross = None
+    if include_cross_check:
+        report("V2 cross-implementation check…", 0.10)
+        cross = reference_cross_check()
     report("V3 configuration consistency…", 0.20)
     consistency = configuration_consistency(
         path, progress=lambda m, f: report(m, 0.20 + 0.3 * f))
@@ -696,7 +703,8 @@ def run_validation(
     large = random.Random(0xB16).randbytes(LARGE_DETERMINISM_BYTES)
     determinism = deterministic_test(list(avalanche_set) + [large], repetitions=repetitions)
     report("Verification complete", 1.0)
-    procedures = [vectors, cross, consistency, collisions, avalanche, distribution, determinism]
+    procedures = [p for p in (vectors, cross, consistency, collisions, avalanche, distribution,
+                              determinism) if p is not None]
     return {
         "schema_version": 3,
         "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

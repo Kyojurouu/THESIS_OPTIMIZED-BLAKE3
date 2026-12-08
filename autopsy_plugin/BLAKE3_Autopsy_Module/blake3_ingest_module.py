@@ -119,8 +119,8 @@ from org.sleuthkit.datamodel import TskData
 _CATCHABLE = (Exception, JavaException)
 
 MODULE_NAME = "Optimized BLAKE3 Hasher"
-MODULE_VERSION = "5.6.2"
-MODULE_BUILD = "2026-12-05-exact-totals-r10"
+MODULE_VERSION = "5.7.0"
+MODULE_BUILD = "2026-12-08-report-redesign-r1"
 KNOWN_EMPTY = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
 
 
@@ -402,6 +402,9 @@ FILE_LIST_COLUMNS = (
     "sha256_matches_autopsy", "end_to_end_elapsed_ms", "engine_elapsed_ms",
     "baseline_blake3_elapsed_ms", "md5_elapsed_ms", "sha256_elapsed_ms",
     "batch_mode", "threads_used", "transfer_buffer", "chunk_size",
+    # Added in 5.7.0 so the standalone application can group the per-file
+    # results of each run by configuration (results by category and size range).
+    "data_source_name", "configuration", "trial_block",
 )
 
 
@@ -983,6 +986,7 @@ def _record(job_id, row):
             stats["skipped"] += 1
         else:
             stats["errors"] += 1
+        row.setdefault("trial_block", stats.get("trial_block", ""))
         try:
             _file_list_append(job_id, row)
         except _CATCHABLE as exc:
@@ -3165,12 +3169,95 @@ def _format_mib(value_mib):
     return "%.2f GiB" % (value / 1024.0)
 
 
+def _format_duration(milliseconds):
+    """Human-readable duration: '0.42 ms', '54.62 s', '1 min 52 s', '1 hr 5 min'."""
+    try:
+        value = float(milliseconds)
+    except _CATCHABLE:
+        return "N/A"
+    if value < 0.0:
+        return "N/A"
+    if value < 1000.0:
+        return "%.2f ms" % value
+    seconds = value / 1000.0
+    if round(seconds, 2) < 60.0:
+        return "%.2f s" % seconds
+    whole = int(round(seconds))
+    if whole < 3600:
+        return "%d min %d s" % (whole // 60, whole % 60)
+    minutes = int(round(seconds / 60.0))
+    return "%d hr %d min" % (minutes // 60, minutes % 60)
+
+
+def _format_count(value):
+    try:
+        return "{:,}".format(int(value))
+    except _CATCHABLE:
+        return _escape(value)
+
+
+# Plain-language labels for the skip reasons recorded by the module. The
+# original wording is kept in the file list CSV and the JSON audit file.
+_SKIP_REASON_LABELS = (
+    ("Directory entry", "Folder &ndash; contains no file data to hash"),
+    ("Unallocated space block", "Unallocated space &ndash; free or deleted disk area, not an actual file"),
+    ("Unused space block", "Unused space &ndash; reserved disk area, not an actual file"),
+    ("Autopsy could not read", "Unreadable file &ndash; the content could not be fully read, so no hash was recorded"),
+)
+
+
+def _skip_reason_label(reason):
+    """HTML-safe, plain-language label for a recorded skip reason."""
+    text = str(reason or "").strip()
+    for prefix, label in _SKIP_REASON_LABELS:
+        if text.startswith(prefix):
+            return label
+    return _escape(text or "Other")
+
+
+def _configuration_name(code):
+    """Configuration name for the report, without the internal C0-C4/R1-R2 code."""
+    code = _normalize_configuration(code)
+    if code == "C4":
+        return "Full optimized BLAKE3 implementation"
+    label = CONFIGURATIONS[code]["label"]
+    parts = label.split(" ", 1)
+    return parts[1] if len(parts) == 2 else label
+
+
+def _configuration_short_name(code):
+    """Short algorithm name used in the Speed Comparison table."""
+    code = _normalize_configuration(code)
+    configuration = CONFIGURATIONS[code]
+    if configuration["algorithm"] != "BLAKE3":
+        return "%s (reference run)" % configuration["algorithm"]
+    return {
+        "C0": "BLAKE3 (standard settings)",
+        "C1": "BLAKE3 (buffer sizing only)",
+        "C2": "BLAKE3 (batching only)",
+        "C3": "BLAKE3 (threading only)",
+    }.get(code, "Optimized BLAKE3")
+
+
+def _configuration_summary(code):
+    """One-line technique summary shown under the algorithm name."""
+    configuration = CONFIGURATIONS[_normalize_configuration(code)]
+    if configuration["algorithm"] != "BLAKE3":
+        return "1 MiB buffer"
+    parts = ["Adaptive buffer" if configuration["adaptive_buffer"] else "1 MiB buffer"]
+    if configuration["batching"]:
+        parts.append("small-file batching")
+    parts.append("multi-threaded" if configuration["profile"] in (
+        "blake3_threads_only", "blake3_optimized") else "single thread")
+    return " &middot; ".join(parts)
+
+
 def _speedup_class(text):
     """Deterministic (non-JS) coloring for a rendered speedup label."""
     label = str(text or "").strip()
     if label == "N/A" or label.startswith("Equivalent"):
         return "speedup-equal"
-    if label.startswith("Evaluated"):
+    if label.startswith("Evaluated") or label.startswith("Optimized"):
         return "speedup-win"
     return "speedup-loss"
 
@@ -3182,7 +3269,8 @@ def _numeric(row, key):
         return None
 
 
-def _format_speedup(comparison_ms, optimized_ms, comparison_label="Comparison"):
+def _format_speedup(comparison_ms, optimized_ms, comparison_label="Comparison",
+                    evaluated_label="Evaluated run"):
     try:
         comparison = float(comparison_ms)
         optimized = float(optimized_ms)
@@ -3192,7 +3280,7 @@ def _format_speedup(comparison_ms, optimized_ms, comparison_label="Comparison"):
         if abs(ratio - 1.0) < 0.005:
             return "Equivalent (1.00x)"
         if ratio > 1.0:
-            return "Evaluated run %.2fx faster" % ratio
+            return "%s %.2fx faster" % (evaluated_label, ratio)
         return "%s %.2fx faster" % (comparison_label, 1.0 / ratio)
     except _CATCHABLE:
         return "N/A"
@@ -3300,9 +3388,7 @@ def _algorithm_job_totals(file_rows, evidence, prefix):
 
 
 def _files_included_label(totals):
-    label = "%d file%s" % (
-        totals["file_count"], "" if totals["file_count"] == 1 else "s"
-    )
+    label = _format_count(totals["file_count"])
     if totals["includes_evidence"]:
         label += " + evidence source"
     return label
@@ -3402,26 +3488,47 @@ def _show_report_popup(report_path):
 
 
 def _configuration_description(code):
-    """Table 7/8 policy of one configuration, in words."""
+    """Processing method of one configuration, in plain technical wording."""
     configuration = CONFIGURATIONS[_normalize_configuration(code)]
     if configuration["algorithm"] != "BLAKE3":
-        return "%s with a fixed 1 MiB buffer, one request per file" % configuration["algorithm"]
+        return ("Files are read with a fixed 1 MiB buffer and hashed with %s, "
+                "one file per engine request." % configuration["algorithm"])
     limit_text = _tier_size_text(_SMALL_FILE_LIMIT)
-    buffer_text = ("adaptive input buffer (%s by file size)" % _describe_buffer_tiers()
-                   if configuration["adaptive_buffer"] else "fixed 1 MiB input buffer")
-    if configuration["adaptive_buffer"] and STREAM_BUFFER_CAP:
-        buffer_text += ", sent from Autopsy in blocks of at most %s" % (
-            _tier_size_text(STREAM_BUFFER_CAP))
-    if configuration["adaptive_buffer"] and READ_AHEAD:
-        buffer_text += ", read ahead on a second thread for inputs of %s and above" % limit_text
-    batch_text = ("files below %s batched up to %d per request" % (limit_text, BATCH_WINDOW)
-                  if configuration["batching"] else "one request per file")
-    thread_text = ("physical-core threads for files of %s and above" % limit_text
-                   if configuration["profile"] in ("blake3_threads_only", "blake3_optimized")
-                   else "one hashing thread")
-    if STREAM_THREADS and configuration["profile"] in ("blake3_threads_only", "blake3_optimized"):
-        thread_text += " (capped at %d by BLAKE3_STREAM_THREADS)" % STREAM_THREADS
-    return "; ".join([buffer_text, batch_text, thread_text])
+    sentences = []
+    if configuration["adaptive_buffer"]:
+        tiers = sorted(BUFFER_TIERS)
+        if tiers:
+            sentences.append("The read buffer is sized to each file, from %s up to %s." % (
+                _tier_size_text(tiers[0]), _tier_size_text(tiers[-1])))
+        else:
+            sentences.append("The read buffer is sized to each file.")
+        stream_parts = []
+        if STREAM_BUFFER_CAP:
+            stream_parts.append("Data is streamed from Autopsy in blocks of up to %s"
+                                % _tier_size_text(STREAM_BUFFER_CAP))
+        if READ_AHEAD:
+            stream_parts.append("files of %s or larger are read ahead on a separate thread"
+                                % limit_text)
+        if stream_parts:
+            text = ", and ".join(stream_parts) + "."
+            sentences.append(text[0].upper() + text[1:])
+    else:
+        sentences.append("Files are read with a fixed 1 MiB buffer.")
+    if configuration["batching"]:
+        sentences.append(
+            "Files smaller than %s are grouped into batches of up to %d per engine "
+            "request to reduce per-file overhead." % (limit_text, BATCH_WINDOW))
+    else:
+        sentences.append("Each file is sent to the engine as a separate request.")
+    if configuration["profile"] in ("blake3_threads_only", "blake3_optimized"):
+        text = ("Files of %s or larger are hashed in parallel across all physical "
+                "CPU cores" % limit_text)
+        if STREAM_THREADS:
+            text += " (limited to %d threads)" % STREAM_THREADS
+        sentences.append(text + ".")
+    else:
+        sentences.append("Hashing runs on a single thread.")
+    return " ".join(sentences)
 
 
 def _generate_report(job_id):
@@ -3533,315 +3640,304 @@ def _generate_report(job_id):
 
         baseline_matches = totals["baseline_matches"]
         baseline_mismatches = totals["baseline_mismatches"]
-        baseline_main_class = "is-good" if baseline_mismatches == 0 else "is-bad"
-        baseline_main_headline = "PASS" if baseline_mismatches == 0 else "FLAGGED"
-        baseline_badge = "badge-green" if baseline_mismatches == 0 else "badge-red"
-        integrity_comparisons = totals["integrity_comparisons"]
+        if configuration["algorithm"] != "BLAKE3":
+            baseline_main = "NOT APPLICABLE"
+            baseline_badge = "badge-amber"
+            baseline_detail = "%s run; checked against its own verification pass" % (
+                configuration["algorithm"])
+        elif baseline_mismatches > 0:
+            baseline_main = "FAIL"
+            baseline_badge = "badge-red"
+            baseline_detail = "%s matched &middot; %s mismatched" % (
+                _format_count(baseline_matches), _format_count(baseline_mismatches))
+        elif baseline_matches == 0:
+            baseline_main = "NOT RUN"
+            baseline_badge = "badge-amber"
+            baseline_detail = "verification passes were not run"
+        else:
+            baseline_main = "PASS"
+            baseline_badge = "badge-green"
+            baseline_detail = "%s matched &middot; 0 mismatched" % _format_count(baseline_matches)
 
         self_test_raw = str(stats.get("self_test", "NOT RUN"))
         self_test_passed = self_test_raw.startswith("PASSED")
-        self_test_class = "is-good" if self_test_passed else "is-bad"
-        self_test_status = "PASSED" if self_test_passed else "FAILED / NOT RUN"
+        self_test_main = "PASS" if self_test_passed else "FAIL"
         self_test_badge = "badge-green" if self_test_passed else "badge-red"
         if ":" in self_test_raw:
             self_test_detail = self_test_raw.split(":", 1)[1].strip()
         else:
-            self_test_detail = self_test_raw
+            self_test_detail = "" if self_test_passed else self_test_raw
 
+        # Summary: overall result of the integrity checks.
+        error_count = totals["error"]
+        skipped_count = totals["skipped"]
+        success_count = totals["ok"]
+        failed_checks = len([flag for flag in (
+            not self_test_passed, baseline_main == "FAIL", warmup_main == "FAIL") if flag])
+        incomplete_checks = len([flag for flag in (
+            baseline_main == "NOT RUN",
+            warmup_main in ("SKIPPED", "DISABLED", "NOT RUN")) if flag])
+        if failed_checks:
+            result_main, result_class = "FLAGGED", "is-bad"
+            result_detail = "%d integrity check%s failed" % (
+                failed_checks, "" if failed_checks == 1 else "s")
+        elif error_count:
+            result_main, result_class = "REVIEW", "is-warn"
+            result_detail = "checks passed; %s file error%s recorded" % (
+                _format_count(error_count), "" if error_count == 1 else "s")
+        elif incomplete_checks:
+            result_main, result_class = "PARTIAL", "is-warn"
+            result_detail = "%d integrity check%s not run" % (
+                incomplete_checks, "" if incomplete_checks == 1 else "s")
+        else:
+            result_main, result_class = "PASS", "is-good"
+            result_detail = "all integrity checks passed"
+
+        evidence_name = str(evidence.get("name") or "Data source")
         evidence_ok = evidence.get("status") == "ok"
         evidence_status = "Completed" if evidence_ok else "Not available"
         evidence_status_class = "is-good" if evidence_ok else "is-bad"
         evidence_status_detail = (
             ("digest recorded to the case blackboard" if POST_ARTIFACTS
-             else "digest recorded in this report (artifact posting off)") if evidence_ok
+             else "digest recorded in this report") if evidence_ok
             else "no evidence-source digest was recorded for this job"
         )
 
-        hashing_speed_detail = "%s" % _escape(
-            _files_included_label(optimized_totals)
-        )
-
-        error_count = totals["error"]
-        skipped_count = totals["skipped"]
-        success_count = totals["ok"]
-        if error_count == 0 and skipped_count == 0:
-            issues_class = "is-good"
-            issues_detail = "no issues detected during this job"
-        elif error_count > 0:
-            issues_class = "is-bad"
-            issues_detail = "see the per-file log below"
+        if success_count and file_elapsed_ms:
+            hashing_speed_main = _format_duration(file_elapsed_ms)
+            hashing_speed_detail = "%s at %s" % (
+                _format_bytes(file_bytes), _format_rate(aggregate_rate))
         else:
-            issues_class = "is-warn"
-            issues_detail = "see the per-file log below"
+            hashing_speed_main = "N/A"
+            hashing_speed_detail = "no files were hashed"
 
-        category_counts = dict(totals["categories"])
-        skip_counts = dict(totals["skip_reasons"])
+        primary_name = _configuration_short_name(code)
+        primary_algorithm = configuration["algorithm"]
 
-        detail_rows = []
+        # ---- Speed comparison -------------------------------------------
+        def _cpu_text(value):
+            return "%.2f %%" % value if value is not None else "N/A"
 
-        def reference_digest_cell(row, prefix):
-            digest = _cell(row, prefix, "N/A")
-            state = row.get(prefix + "_matches_autopsy")
-            if state is True:
-                return digest + '<br><span class="badge badge-green">AUTOPSY MATCH</span>'
-            if state is False:
-                return digest + '<br><span class="badge badge-red">AUTOPSY MISMATCH</span>'
-            return digest + '<br><span class="badge badge-amber">AUTOPSY N/A</span>'
+        def _rss_text(value):
+            return _format_mib(value) if value is not None else "N/A"
 
-        for row in file_rows:
-            try:
-                if row.get("baseline_blake3_matches") is True:
-                    baseline_match = '<span class="badge badge-green">MATCH</span>'
-                elif row.get("baseline_blake3_status") == "ok":
-                    baseline_match = '<span class="badge badge-red">MISMATCH</span>'
-                else:
-                    baseline_match = '<span class="badge badge-amber">N/A</span>'
-                row_rss = _numeric(row, "peak_rss_mb")
-                name_cell = _cell(row, "name", "(unnamed)")
-                if row.get("batch_mode"):
-                    name_cell += (
-                        ' <span class="badge badge-amber" '
-                        'title="Timing distributed across a batched IPC round '
-                        'trip, not individually measured">BATCH-EST</span>'
-                    )
-                detail_rows.append(
-                    "<tr><td>%s</td><td>%s</td><td class='num'>%s</td>"
-                    "<td class='digest'>%s</td><td class='digest'>%s</td>"
-                    "<td>%s</td><td class='digest'>%s</td>"
-                    "<td class='digest'>%s</td>"
-                    "<td class='num'>%s</td>"
-                    "<td class='num'>%s</td><td class='num'>%s</td>"
-                    "<td class='num'>%s</td><td>%s</td></tr>" % (
-                        name_cell,
-                        _cell(row, "category", "Other"),
-                        _cell(row, "size_bytes", "0"),
-                        _cell(row, "digest", "N/A"),
-                        _cell(row, "baseline_blake3_digest", "N/A"),
-                        baseline_match,
-                        reference_digest_cell(row, "md5"),
-                        reference_digest_cell(row, "sha256"),
-                        _cell(row, "end_to_end_elapsed_ms", "N/A"),
-                        _cell(row, "throughput_mb_s", "N/A"),
-                        _cell(row, "cpu_utilization_percent", "N/A"),
-                        _format_mib(row_rss) if row_rss is not None else "N/A",
-                        _status_badge(row.get("status")),
-                    )
-                )
-            except _CATCHABLE as exc:
-                detail_rows.append(
-                    "<tr><td>%s</td><td colspan='12'>Row unavailable: %s</td></tr>"
-                    % (_escape(row.get("name", "(unnamed)")), _escape(str(exc)))
-                )
-
-        category_rows = []
-        for category in sorted(category_counts.keys()):
-            category_rows.append(
-                "<tr><td>%s</td><td class='num'>%s</td></tr>" % (
-                    _escape(category), category_counts[category]
+        def _comparison_row(label, summary, algorithm_totals):
+            if algorithm_totals["file_count"] == 0 and not algorithm_totals["includes_evidence"]:
+                return ""
+            speedup_text = _format_speedup(
+                algorithm_totals["elapsed_ms"], optimized_totals["elapsed_ms"],
+                label, primary_name)
+            if speedup_text == "N/A" or speedup_text.startswith("Equivalent"):
+                speedup_class = "speedup-equal"
+            elif algorithm_totals["elapsed_ms"] > optimized_totals["elapsed_ms"]:
+                speedup_class = "speedup-win"
+            else:
+                speedup_class = "speedup-loss"
+            return (
+                "<tr><td class=\"algorithm\">%s<span class=\"role\">%s</span></td>"
+                "<td class=\"num\">%s</td><td class=\"num\">%s</td>"
+                "<td class=\"num\"><strong>%s</strong></td><td class=\"num\">%s</td>"
+                "<td class=\"num\">%s</td>"
+                "<td><span class=\"speedup %s\">%s</span></td></tr>" % (
+                    _escape(label), summary,
+                    _files_included_label(algorithm_totals),
+                    _escape(_format_duration(algorithm_totals["elapsed_ms"])),
+                    _escape(_format_rate(algorithm_totals["throughput_mb_s"])),
+                    _escape(_cpu_text(algorithm_totals["average_cpu"])),
+                    _escape(_rss_text(algorithm_totals["peak_rss"])),
+                    speedup_class, _escape(speedup_text),
                 )
             )
+
+        comparison_rows = [
+            "<tr class=\"primary-row\"><td class=\"algorithm\">%s<span class=\"role\">%s</span></td>"
+            "<td class=\"num\">%s</td><td class=\"num\">%s</td>"
+            "<td class=\"num\"><strong>%s</strong></td><td class=\"num\">%s</td>"
+            "<td class=\"num\">%s</td>"
+            "<td><span class=\"badge badge-blue\">Reference</span></td></tr>" % (
+                _escape(primary_name), _configuration_summary(code),
+                _files_included_label(optimized_totals),
+                _escape(_format_duration(optimized_totals["elapsed_ms"])),
+                _escape(_format_rate(optimized_totals["throughput_mb_s"])),
+                _escape(_cpu_text(optimized_totals["average_cpu"])),
+                _escape(_rss_text(optimized_totals["peak_rss"])),
+            )
+        ]
+        other_rows = (
+            _comparison_row("Standard BLAKE3",
+                            "Standard implementation &middot; 1 MiB buffer &middot; single thread",
+                            baseline_totals)
+            + _comparison_row("SHA-256", "1 MiB buffer", sha256_totals)
+            + _comparison_row("MD5", "1 MiB buffer", md5_totals)
+        )
+        if other_rows:
+            comparison_rows.append(other_rows)
+        else:
+            comparison_rows.append(
+                "<tr><td colspan='7'>Verification passes were not run, so no "
+                "comparison with other algorithms is available.</td></tr>")
+
+        if not stats.get("verification_passes"):
+            speed_comparison_note = (
+                "Verification passes were turned off for this run, so only the "
+                "performance of %s over the readable files is shown." % _escape(primary_name))
+            verification_text = "Turned off"
+        elif COMPARE_EVERY_FILE:
+            speed_comparison_note = (
+                "Performance of %s against standard BLAKE3, SHA-256 and MD5 over the "
+                "same set of readable files. %s Figures reflect this single ingest run." % (
+                    _escape(primary_name),
+                    "All passes were run under the same conditions with a warm file cache."
+                    if FILE_CACHE_WARMUP else
+                    "Verification passes run after hashing and may benefit from a warmer "
+                    "file cache."))
+            verification_text = "Standard BLAKE3, MD5 and SHA-256 computed for every file"
+        else:
+            speed_comparison_note = (
+                "Performance of %s against standard BLAKE3, SHA-256 and MD5. The other "
+                "algorithms were run on a sample of up to %s files per category (files of "
+                "%s or larger), so the Files column shows how many items each total covers. "
+                "Figures reflect this single ingest run." % (
+                    _escape(primary_name), COMPARISON_SAMPLE_LIMIT,
+                    _escape(_format_bytes(PERFORMANCE_MIN_BYTES))))
+            verification_text = (
+                "Standard BLAKE3, MD5 and SHA-256 computed for a sample of up to %s files "
+                "per category" % INTEGRITY_SAMPLE_LIMIT)
+
+        # ---- Files overview ---------------------------------------------
+        category_counts = dict(totals["categories"])
+        category_rows = []
+        for category in sorted(category_counts.keys()):
+            category_rows.append("<tr><td>%s</td><td class='num'>%s</td></tr>" % (
+                _escape(category), _format_count(category_counts[category])))
         if not category_rows:
             category_rows.append("<tr><td colspan='2'>No successfully hashed files.</td></tr>")
 
+        skip_labels = {}
+        for reason, count in dict(totals["skip_reasons"]).items():
+            label = _skip_reason_label(reason)
+            skip_labels[label] = skip_labels.get(label, 0) + count
         skip_rows = []
-        for reason in sorted(skip_counts.keys()):
-            skip_rows.append(
-                "<tr><td>%s</td><td class='num'>%s</td></tr>" % (
-                    _escape(reason), skip_counts[reason]
-                )
-            )
+        for label in sorted(skip_labels.keys()):
+            skip_rows.append("<tr><td>%s</td><td class='num'>%s</td></tr>" % (
+                label, _format_count(skip_labels[label])))
         if not skip_rows:
             skip_rows.append("<tr><td colspan='2'>No files skipped.</td></tr>")
 
-        evidence_digest = _cell(evidence, "digest", "Not available")
-        evidence_name = _cell(evidence, "name", "Data source")
-        evidence_rss_numeric = _numeric(evidence, "peak_rss_mb")
-        evidence_reference_rows = []
-        if evidence.get("baseline_blake3_matches") is True:
-            baseline_match_text = '<br><span class="badge badge-green">MATCH</span>'
-        elif configuration["algorithm"] != "BLAKE3":
-            baseline_match_text = '<br><span class="badge badge-amber">NOT COMPARED (%s RUN)</span>' % (
-                _escape(configuration["algorithm"]))
-        else:
-            baseline_match_text = '<br><span class="badge badge-red">MISMATCH / UNAVAILABLE</span>'
+        # ---- Full per-file log (evidence source first, then files) ------
+        def _digest_line(label, digest, badge="", main=False):
+            return "<div class=\"dg%s\"><span class=\"dg-k\">%s</span><code>%s</code>%s</div>" % (
+                " dg-main" if main else "", label, digest, badge)
 
-        evidence_reference_rows.append(
-            "<tr><td class='algorithm'>Baseline BLAKE3</td>"
-            "<td>Reference BLAKE3 implementation (fixed 1&nbsp;MiB buffer, single thread)</td>"
-            "<td>%s</td><td>%s</td><td class='digest'>%s%s</td></tr>" % (
-                _escape(_format_ms(evidence.get("baseline_blake3_elapsed_ms"))),
-                _escape(_format_rate(evidence.get("baseline_blake3_throughput_mb_s"))),
-                _cell(evidence, "baseline_blake3_digest", "Not available"),
-                baseline_match_text,
-            )
-        )
-        for label, prefix in (("MD5", "md5"), ("SHA-256", "sha256")):
-            evidence_reference_rows.append(
-                "<tr><td class='algorithm'>%s</td><td>Verification pass (fixed 1&nbsp;MiB buffer)</td>"
-                "<td>%s</td><td>%s</td><td class='digest'>%s</td></tr>" % (
-                    label,
-                    _escape(_format_ms(evidence.get(prefix + "_elapsed_ms"))),
-                    _escape(_format_rate(evidence.get(prefix + "_throughput_mb_s"))),
-                    _cell(evidence, prefix + "_digest", "Not available"),
-                )
-            )
+        def _autopsy_badge(row, prefix):
+            state = row.get(prefix + "_matches_autopsy")
+            if state is True:
+                return '<span class="badge badge-green badge-sm">AUTOPSY MATCH</span>'
+            if state is False:
+                return '<span class="badge badge-red badge-sm">AUTOPSY MISMATCH</span>'
+            return ""
 
-        if not stats.get("verification_passes"):
-            integrity_scope_text = (
-                "Verification passes were turned off for this run, so the evaluated "
-                "digests were not compared with an independent baseline BLAKE3 pass."
-            )
-            speed_comparison_note = (
-                "Only the evaluated configuration ran. Controlled comparisons between "
-                "configurations use the trials CSV (30 trials per configuration)."
-            )
-            per_file_log_note = "Verification passes were turned off for this run."
-        elif COMPARE_EVERY_FILE:
-            integrity_scope_text = (
-                "After hashing, every file was hashed again in separate full passes with "
-                "baseline BLAKE3, MD5 and SHA-256. A file whose evaluated BLAKE3 digest "
-                "differs from the baseline BLAKE3 digest is marked as an error."
-            )
-            speed_comparison_note = (
-                "Single-run view: the evaluated configuration against the verification "
-                "passes over the same readable files (files only; the evidence source is "
-                "reported separately). %s The controlled comparison of C0-C4 uses separate "
-                "runs recorded in the trials CSV (30 trials per configuration)."
-                % (("All passes run in the same phase of the ingest job: files are hashed "
-                    "in groups of up to %d per ingest thread, and each group's verification "
-                    "passes follow immediately. Each file was read once, untimed, before its "
-                    "evaluated request, so every pass starts from a warm cache."
-                    % PENDING_CHUNK_FILES) if FILE_CACHE_WARMUP else
-                   "The verification passes run after hashing and may read from a warmer "
-                   "file cache.")
-            )
-            per_file_log_note = (
-                "Totals cover every readable file, with its evaluated digest and the "
-                "baseline BLAKE3, MD5 and SHA-256 verification digests (the table below "
-                "lists problem files and a sample; the file list CSV has every file)."
-            )
-        else:
-            integrity_scope_text = (
-                "Confirms the optimized digest matches an independently computed "
-                "BLAKE3 digest, sampled across up to %s files per evidence "
-                "category. Performance is measured separately on up to %s files "
-                "per category, restricted to files &ge; %s, so small-file overhead "
-                "doesn't distort the speed comparison." % (
-                    INTEGRITY_SAMPLE_LIMIT,
-                    COMPARISON_SAMPLE_LIMIT,
-                    _escape(_format_bytes(PERFORMANCE_MIN_BYTES)),
-                )
-            )
-            speed_comparison_note = (
-                "Each algorithm's \"Total Time\" and \"Throughput\" below cover every "
-                "file that algorithm actually processed (plus the evidence source, "
-                "where completed) &mdash; the same measurement basis used for "
-                "\"Hashing Speed\" in the Executive Summary above. The \"Files\" "
-                "column shows how many items went into each total; algorithms may "
-                "cover different file counts when sampling is enabled, so it's shown "
-                "explicitly rather than assumed."
-            )
-            per_file_log_note = (
-                "The evaluated configuration covers every readable file. Verification "
-                "passes cover the recorded stratified sample."
-            )
+        def _metric(row, key, formatter):
+            value = _numeric(row, key)
+            return _escape(formatter(value)) if value is not None else "N/A"
 
-        def _comparison_row(label, profile_text, totals, role_text):
-            time_text = _format_ms(totals["elapsed_ms"])
-            rate_text = _format_rate(totals["throughput_mb_s"])
-            cpu_text = (
-                "%.2f %%" % totals["average_cpu"]
-                if totals["average_cpu"] is not None else "N/A"
-            )
-            rss_text = (
-                _format_mib(totals["peak_rss"])
-                if totals["peak_rss"] is not None else "N/A"
-            )
-            speedup_text = _format_speedup(
-                totals["elapsed_ms"], optimized_totals["elapsed_ms"], label
-            )
+        def _log_row(row, is_evidence):
+            status = str(row.get("status") or "")
+            name_html = '<span class="item-name">%s</span>' % _cell(row, "name", "(unnamed)")
+            if is_evidence:
+                kind_html = "Evidence source"
+            else:
+                kind_html = _cell(row, "category", "Other")
+                if row.get("batch_mode"):
+                    kind_html += (
+                        ' &middot; <span class="badge badge-amber badge-sm" style="margin-left:0" '
+                        'title="Small file hashed in a batch; its time is a share of the '
+                        'batch request">BATCHED</span>')
+            name_html += '<span class="item-kind">%s</span>' % kind_html
+            if status == "skipped":
+                name_html += '<span class="item-reason">%s</span>' % _skip_reason_label(
+                    row.get("reason"))
+            elif status != "ok" and row.get("error"):
+                name_html += '<span class="item-error">%s</span>' % _cell(row, "error")
+
+            digest_html = []
+            if status == "skipped" or not row.get("digest"):
+                digest_html.append(_digest_line(primary_algorithm, "N/A"))
+            else:
+                digest_html.append(_digest_line(
+                    primary_algorithm, _cell(row, "digest"), main=True))
+                if row.get("baseline_blake3_digest"):
+                    if row.get("baseline_blake3_matches") is True:
+                        badge = '<span class="badge badge-green badge-sm">MATCH</span>'
+                    elif row.get("baseline_blake3_status") == "ok" and primary_algorithm == "BLAKE3":
+                        badge = '<span class="badge badge-red badge-sm">MISMATCH</span>'
+                    else:
+                        badge = ""
+                    digest_html.append(_digest_line(
+                        "Standard", _cell(row, "baseline_blake3_digest"), badge))
+                for label, prefix in (("MD5", "md5"), ("SHA-256", "sha256")):
+                    digest = row.get(prefix) or row.get(prefix + "_digest")
+                    if digest:
+                        digest_html.append(_digest_line(
+                            label, _escape(digest), _autopsy_badge(row, prefix)))
+
             return (
-                "<tr><td class='algorithm'>%s</td><td>%s</td>"
-                "<td>%s</td><td>%s</td><td><strong>%s</strong></td>"
-                "<td>%s</td><td>%s</td>"
-                "<td><span class=\"speedup %s\">%s</span></td><td>%s</td></tr>" % (
-                    _escape(label),
-                    profile_text,
-                    _escape(_files_included_label(totals)),
-                    _escape(time_text),
-                    _escape(rate_text),
-                    _escape(cpu_text),
-                    _escape(rss_text),
-                    _speedup_class(speedup_text),
-                    _escape(speedup_text),
-                    role_text,
+                "<tbody class='item%s'><tr><td>%s</td><td class='num'>%s</td>"
+                "<td class='num'>%s</td><td class='num'>%s</td><td class='num'>%s</td>"
+                "<td class='num'>%s</td><td>%s</td></tr>"
+                "<tr class='dg-row'><td colspan='7'>%s</td></tr></tbody>" % (
+                    " evidence" if is_evidence else "",
+                    name_html,
+                    _escape(_format_bytes(row.get("size_bytes", 0) or 0)),
+                    _metric(row, "end_to_end_elapsed_ms", _format_duration),
+                    _metric(row, "throughput_mb_s", _format_rate),
+                    _metric(row, "cpu_utilization_percent", _format_percent),
+                    _metric(row, "peak_rss_mb", _format_mib),
+                    _status_badge(status),
+                    "\n".join(digest_html),
                 )
             )
 
-        optimized_row_html = (
-            "<tr class=\"primary-row\"><td class=\"algorithm\">%s"
-            "<span class=\"role\">Evaluated configuration</span></td>"
-            "<td>%s (%s)</td>"
-            "<td>%s</td><td>%s</td><td><strong>%s</strong></td>"
-            "<td>%s</td><td>%s</td>"
-            "<td><span class=\"badge badge-blue\">Reference baseline</span></td>"
-            "<td>%s</td></tr>" % (
-                _escape(primary_label),
-                _escape(_configuration_description(code)),
-                _cell(evidence, "simd_tier", "Native runtime dispatch"),
-                _escape(_files_included_label(optimized_totals)),
-                _escape(_format_ms(optimized_totals["elapsed_ms"])),
-                _escape(_format_rate(optimized_totals["throughput_mb_s"])),
-                (
-                    "%.2f %%" % optimized_totals["average_cpu"]
-                    if optimized_totals["average_cpu"] is not None else "N/A"
-                ),
-                (
-                    _format_mib(optimized_totals["peak_rss"])
-                    if optimized_totals["peak_rss"] is not None else "N/A"
-                ),
-                (("Digest posted to the case blackboard" if POST_ARTIFACTS
-                  else "Digest recorded in this report (artifact posting off)")
-                 if configuration["algorithm"] == "BLAKE3"
-                 else "Reference run; no BLAKE3 artifacts posted"),
-            )
-        )
-        comparison_rows_html = (
-            optimized_row_html
-            + _comparison_row(
-                "Baseline BLAKE3",
-                "Verification pass: fixed 1&nbsp;MiB buffer, one thread, one request per "
-                "file, same BLAKE3 library",
-                baseline_totals,
-                "Digest agreement check (Eq. 13)",
-            )
-            + _comparison_row(
-                "SHA-256",
-                "Verification pass: fixed 1&nbsp;MiB buffer",
-                sha256_totals,
-                "Reference point; also checked against Autopsy's stored digest",
-            )
-            + _comparison_row(
-                "MD5",
-                "Verification pass: fixed 1&nbsp;MiB buffer",
-                md5_totals,
-                "Reference point; also checked against Autopsy's stored digest",
-            )
-        )
+        detail_rows = []
+        for is_evidence, source_rows in ((True, evidence_rows), (False, file_rows)):
+            for row in source_rows:
+                try:
+                    detail_rows.append(_log_row(row, is_evidence))
+                except _CATCHABLE as exc:
+                    detail_rows.append(
+                        "<tbody><tr><td>%s</td><td colspan='6'>Row unavailable: %s</td></tr></tbody>"
+                        % (_escape(row.get("name", "(unnamed)")), _escape(str(exc))))
 
-        unreadable_count = totals["unreadable"] + len([
-            row for row in rows if row.get("source_kind") != "File"
-            and str(row.get("error", "")).startswith(UNREADABLE_PREFIXES)])
-        recovery_events = stats.get("engine_restarts", 0) + stats.get("batch_fallbacks", 0)
-        recovery_text = (
-            "%d unreadable item(s) recorded and skipped; %d engine restart(s); "
-            "%d batch(es) re-sent one file at a time%s%s" % (
-                unreadable_count, stats.get("engine_restarts", 0),
-                stats.get("batch_fallbacks", 0),
-                "; the engine became unavailable and later items were recorded as errors"
-                if stats.get("engine_unavailable") else "",
-                "; exclude this run from the trials" if recovery_events
-                and stats.get("trial_block") else ""))
+        # ---- Run details ------------------------------------------------
+        if buffer_checked:
+            buffer_check_text = "Engine used the expected buffer size for %s of %s items" % (
+                _format_count(buffer_checked - buffer_mismatches), _format_count(buffer_checked))
+        else:
+            buffer_check_text = "Not checked"
+        if evidence.get("simd_tier") or evidence.get("threads_used"):
+            threads_value = str(evidence.get("threads_used") or "N/A")
+            engine_text = "%s &middot; %s thread%s" % (
+                _cell(evidence, "simd_tier", "Native runtime dispatch"),
+                _escape(threads_value), "" if threads_value == "1" else "s")
+        else:
+            engine_text = "N/A"
+
+        def _autopsy_summary(algorithm):
+            counts = autopsy_check_counts[algorithm]
+            return "%s available &middot; %s matched &middot; %s mismatched" % (
+                _format_count(counts["available"]), _format_count(counts["matches"]),
+                _format_count(counts["mismatches"]))
+
+        completeness_text = (
+            "%s of readable files hashed" % _format_percent(run.get("completeness_percent"))
+            if run.get("completeness_percent") not in ("", None) else "N/A")
+        agreement_text = (
+            _format_percent(run.get("digest_agreement_percent"))
+            if run.get("digest_agreement_percent") not in ("", None)
+            else "Not available (no standard BLAKE3 comparison in this run)")
+        readable_files = run.get("readable_files", "")
+        readable_text = _format_count(readable_files) if readable_files not in ("", None) else "Unknown"
+
         case_name = _safe_case_name()
         examiner = _safe_examiner()
         generated = _local_timestamp()
@@ -3867,26 +3963,33 @@ def _generate_report(job_id):
         file_list_path = _finish_file_list(
             job_id, report_dir, "BLAKE3_Hash_Report_%s_%s" % (safe_stem, stamp))
         stats["file_list_csv"] = file_list_path
-        listed_rows = len(file_rows)
-        table_note = (
-            "Lists %d of %d recorded files: every error, digest mismatch and unreadable "
-            "file (up to %d), then the first %d hashed files. Folder entries are not "
-            "listed. %s Every total in this report covers all files." % (
-                listed_rows, success_count + error_count + skipped_count,
-                REPORT_PROBLEM_ROWS, REPORT_SAMPLE_ROWS,
-                ("The complete list of every file is in %s." % os.path.basename(file_list_path))
-                if file_list_path else "The complete file list was not written."))
-        artifacts_text = (
-            "posted to the case (Data Artifacts &rarr; BLAKE3 Hash (Optimized))" if POST_ARTIFACTS
-            else "not posted (BLAKE3_POST_ARTIFACTS=0, trial mode); digests are in this "
-                 "report and the file list CSV")
+        file_list_name = os.path.basename(file_list_path) if file_list_path else ""
+        listed_rows = len(file_rows) + len(evidence_rows)
+        recorded_items = success_count + error_count + skipped_count + len(evidence_rows)
+        if listed_rows >= recorded_items:
+            table_scope = "This table lists all %s recorded items." % _format_count(recorded_items)
+        else:
+            table_scope = (
+                "This table lists %s of %s recorded items: all errors, mismatches and "
+                "unreadable files (up to %s), followed by the first %s successfully hashed "
+                "files. Folder entries are not listed." % (
+                    _format_count(listed_rows), _format_count(recorded_items),
+                    _format_count(REPORT_PROBLEM_ROWS), _format_count(REPORT_SAMPLE_ROWS)))
+        per_file_log_note = (
+            "Hash results for the evidence source and each processed file. %s %s%s" % (
+                table_scope,
+                ("The complete list is saved as <strong>%s</strong>." % _escape(file_list_name))
+                if file_list_name else "The complete file list could not be written.",
+                "" if stats.get("verification_passes") else
+                " Verification passes were turned off, so only the %s digest is shown."
+                % _escape(primary_algorithm)))
         json_path = os.path.join(
             report_dir, "BLAKE3_Hash_Report_%s_%s.json" % (safe_stem, stamp)
         )
 
         html = """<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>%(evidence_name)s - BLAKE3 Forensic Hash Report</title>
+<title>%(evidence_name)s - Optimized BLAKE3 Hash Verification Report</title>
 <style>
 :root{--navy:#13293d;--navy-deep:#0c1c29;--ink:#1e2b33;--muted:#5c6b74;--line:#dde3e7;--bg:#f6f7f9;--panel:#ffffff;--accent:#2f6690;--green:#1f7a4d;--green-bg:#eaf5ee;--amber:#8a6100;--amber-bg:#fbf3df;--red:#a32020;--red-bg:#faeaea;--blue:#2f6690;--blue-bg:#eaf2f7;--sidebar-w:272px}
 *{box-sizing:border-box}
@@ -3900,7 +4003,6 @@ body{margin:0;background:var(--bg);color:var(--ink);font-family:"Segoe UI",Arial
 .brand-row{display:flex;align-items:center;gap:8px}
 .brand-icon{width:42px;height:42px;flex:0 0 auto;object-fit:contain}
 .brand-name{color:#fff;font-size:25px;font-weight:800;letter-spacing:.6px;text-transform:uppercase}
-.sidebar-title{color:#fff;font-size:15px;font-weight:700;line-height:1.3}
 .sidebar-sub{color:#8fa5b3;font-size:12px;margin-left:12px}
 .sidebar-meta{margin:0;padding:16px 20px;border-bottom:1px solid rgba(255,255,255,.08);font-size:12px}
 .sidebar-meta>div{display:flex;justify-content:space-between;gap:10px;padding:4px 0}
@@ -3917,43 +4019,32 @@ body{margin:0;background:var(--bg);color:var(--ink);font-family:"Segoe UI",Arial
 .sidebar-footer{padding:14px 20px 20px;border-top:1px solid rgba(255,255,255,.08);display:flex;flex-direction:column;gap:8px}
 .print-btn{background:transparent;border:1px solid rgba(255,255,255,.28);color:#e7eef2;padding:8px 10px;border-radius:5px;font-size:12px;cursor:pointer}
 .print-btn:hover{background:rgba(255,255,255,.08)}
-.print-btn:active{background:rgba(255,255,255,.14)}
 .print-btn:focus-visible{outline:2px solid #6fb3d9;outline-offset:1px}
 .top-link{color:#8fa5b3;font-size:11px;text-decoration:none}
 .top-link:hover{color:#fff;text-decoration:underline}
 .nav-toggle-input{display:none}
 .nav-toggle-label{display:none}
-.main{flex:1 1 auto;min-width:0;max-width:1080px;margin:0 auto;padding:32px 34px 56px}
+.main{flex:1 1 auto;min-width:0;max-width:1280px;margin:0 auto;padding:32px 34px 56px}
 .hero{background:var(--navy);color:#fff;padding:22px 26px;border-left:4px solid var(--accent)}
 .eyebrow{font-size:11px;font-weight:700;letter-spacing:1.2px;text-transform:uppercase;color:#9fc3d8}
 h1{margin:6px 0 8px;font-size:24px;line-height:1.25;font-weight:700}
-.hero-subtitle{margin:0;max-width:760px;color:#cfe0ea;font-size:13px}
+.hero-subtitle{margin:0;max-width:820px;color:#cfe0ea;font-size:13px}
 section{margin-top:36px;scroll-margin-top:18px}
 h2{color:var(--navy);font-size:17px;margin:0 0 12px;padding-bottom:8px;border-bottom:2px solid var(--line);font-weight:700}
-h3{color:var(--navy);font-size:13.5px;margin:18px 0 8px;font-weight:700}
 .section-note{color:var(--muted);font-size:12.5px;margin:-4px 0 14px}
-.stat-strip{display:flex;flex-wrap:wrap;border:1px solid var(--line);border-top:none;background:var(--panel)}
-.stat{flex:1 1 180px;padding:14px 18px;border-right:1px solid var(--line);border-bottom:1px solid var(--line)}
+.stat-strip{display:flex;flex-wrap:wrap;border:1px solid var(--line);background:var(--panel)}
+.stat{flex:1 1 200px;padding:14px 18px;border-right:1px solid var(--line);border-bottom:1px solid var(--line)}
 .stat:last-child{border-right:none}
 .stat-label{color:var(--muted);font-size:10.5px;text-transform:uppercase;letter-spacing:.6px;font-weight:700}
-.stat-value{color:var(--navy);font-size:17px;font-weight:700;margin-top:5px;word-break:break-word}
-.total-summary{border:1px solid var(--line);background:var(--panel);padding:14px 16px 0;margin-top:14px}
-.total-summary-heading{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin:0 0 12px;color:var(--navy);font-size:13px;font-weight:700}
-.total-summary-heading span{color:var(--muted);font-size:11px;font-weight:400}
-.total-summary .stat-strip{border:0;border-top:1px solid var(--line);margin:0 -16px}
-.total-summary .stat{flex:1 1 150px;padding:12px 16px}
-.total-summary .stat-value{font-size:16px}
-.total-summary .stat-value.emphasis{color:var(--green)}
 .status-line{display:flex;flex-direction:column;gap:3px;margin-top:5px}
 .status-line .status-main{font-size:17px;font-weight:800;letter-spacing:.2px;color:var(--navy)}
 .status-line .status-main.is-good{color:var(--green)}
 .status-line .status-main.is-bad{color:var(--red)}
 .status-line .status-main.is-warn{color:var(--amber)}
-.status-line .status-detail{font-size:10.5px;font-weight:600;letter-spacing:.15px;color:var(--muted);text-transform:none}
-.badge .status-detail{display:inline;font-size:9px;font-weight:600;opacity:.82;margin-left:4px}
+.status-line .status-detail{font-size:11px;font-weight:600;letter-spacing:.15px;color:var(--muted)}
 table.table-kv{table-layout:fixed}
-table.table-kv th{width:44%%;white-space:normal}
-table.table-kv td{width:56%%;white-space:normal}
+table.table-kv th{white-space:normal}
+table.table-kv td{white-space:normal;overflow-wrap:anywhere}
 .panel{background:var(--panel);border:1px solid var(--line);padding:0;margin-top:14px;overflow-x:auto}
 .panel>table{margin-top:0}
 table{width:100%%;border-collapse:collapse;background:var(--panel);font-size:12.5px}
@@ -3962,8 +4053,8 @@ th{background:var(--navy);color:#fff;font-size:10.5px;text-transform:uppercase;l
 tbody tr:hover td{background:#f1f6f9}
 tbody tr:nth-child(even) td{background:#fafbfc}
 tbody tr:nth-child(even):hover td{background:#f1f6f9}
+.kv-group th{background:#eef2f5;color:var(--navy);font-size:10.5px;letter-spacing:.6px}
 .algorithm{font-weight:700;color:var(--navy)}
-.total-algorithm{font-weight:400;color:var(--navy);white-space:nowrap}
 .role{display:block;color:var(--muted);font-size:11px;font-weight:400;margin-top:2px}
 .primary-row td{background:#eef5f9!important}
 .primary-row:hover td{background:#e6f0f6!important}
@@ -3972,18 +4063,37 @@ tbody tr:nth-child(even):hover td{background:#f1f6f9}
 .badge-amber{color:var(--amber);background:var(--amber-bg)}
 .badge-red{color:var(--red);background:var(--red-bg)}
 .badge-blue{color:var(--blue);background:var(--blue-bg)}
+.badge-sm{padding:1px 6px;font-size:9.5px;margin-left:6px;vertical-align:1px}
 .speedup{display:inline-block;border-radius:3px;padding:3px 8px;font-size:11px;font-weight:700;white-space:nowrap;letter-spacing:.2px;background:#eef1f3;color:var(--muted)}
 .speedup-win{background:var(--green-bg);color:var(--green)}
 .speedup-loss{background:var(--red-bg);color:var(--red)}
 .speedup-equal{background:#eef1f3;color:var(--muted)}
-.legend{display:flex;flex-wrap:wrap;gap:16px;padding:10px 14px;font-size:11.5px;color:var(--muted);background:#fafbfc;border:1px solid var(--line);border-top:none}
+.legend{display:flex;flex-wrap:wrap;gap:16px;padding:10px 14px;font-size:11.5px;color:var(--muted);background:#fafbfc;border-top:1px solid var(--line)}
 .legend span{display:inline-flex;align-items:center;gap:6px}
 .legend i{width:9px;height:9px;border-radius:50%%;display:inline-block}
 .legend .dot-green{background:var(--green)}
 .legend .dot-gray{background:#9aa7ae}
 .legend .dot-red{background:var(--red)}
-.digest{font-family:Consolas,"Courier New",monospace;font-size:11px;word-break:break-all;color:#33474f}
 .num{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+.two-col{display:flex;flex-wrap:wrap;gap:14px}
+.two-col>.panel{flex:1 1 320px}
+.panel-title{margin:0;padding:10px 12px;font-size:12px;font-weight:700;color:var(--navy);border-bottom:1px solid var(--line);background:#fafbfc}
+.item-name{font-weight:600;color:var(--navy);overflow-wrap:anywhere}
+.item-kind{display:block;color:var(--muted);font-size:11px;margin-top:2px}
+.item-reason{display:block;color:var(--muted);font-size:11px;margin-top:4px}
+.item-error{display:block;color:var(--red);font-size:11px;margin-top:4px;font-family:Consolas,"Courier New",monospace;overflow-wrap:anywhere}
+table.log tbody.item td{background:var(--panel);border-bottom:none}
+table.log tbody.item tr.dg-row td{padding-top:2px;padding-bottom:12px;border-bottom:1px solid var(--line);font-style:normal;text-align:left;color:inherit}
+table.log tbody.item:nth-of-type(even) td{background:#fafbfc}
+table.log tbody.item:hover td{background:#f1f6f9}
+table.log tbody.item.evidence td{background:#eef5f9}
+table.log tbody.item.evidence tr.dg-row td{border-bottom:2px solid #c9dbe6}
+.dg{display:flex;align-items:baseline;gap:8px;padding:1px 0}
+.dg+.dg{margin-top:3px}
+.dg-k{flex:0 0 70px;color:var(--muted);font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.4px}
+.dg code{font-family:Consolas,"Courier New",monospace;font-size:11px;color:#33474f;overflow-wrap:anywhere}
+.dg .badge{flex:0 0 auto}
+.dg-main code{color:var(--navy);font-weight:600}
 .footer{margin-top:40px;padding-top:16px;border-top:1px solid var(--line);color:var(--muted);font-size:11px}
 td[colspan]{color:var(--muted);font-style:italic;text-align:center;padding:18px}
 @media(max-width:960px){
@@ -4006,6 +4116,7 @@ h1{font-size:20px}
 body{background:#fff}
 section{margin-top:22px}
 .panel{overflow-x:visible}
+th{position:static}
 }
 </style></head><body>
 <a class="skip-link" href="#main-content">Skip to report content</a>
@@ -4023,90 +4134,85 @@ section{margin-top:22px}
 <div><dt>Case</dt><dd>%(case_name)s</dd></div>
 <div><dt>Examiner</dt><dd>%(examiner)s</dd></div>
 <div><dt>Evidence</dt><dd>%(evidence_name)s</dd></div>
-<div><dt>Configuration</dt><dd>%(primary_label)s</dd></div>
-<div><dt>Trial block</dt><dd>%(trial_block)s</dd></div>
 <div><dt>Generated</dt><dd>%(generated)s</dd></div>
 </dl>
 <div class="sidebar-scroll">
 <p class="sidebar-label">Contents</p>
 <ol class="toc">
-<li><a href="#executive-summary">Summary</a></li>
-<li><a href="#run-configuration">Run Configuration</a></li>
-<li><a href="#architecture">Integrity &amp; Verification</a></li>
-<li><a href="#algorithm-comparison">Speed Comparison</a></li>
-<li><a href="#evidence-source">Evidence Source Result</a></li>
-<li><a href="#benchmark-scope">Benchmark Details</a></li>
-<li><a href="#file-summary">File-by-File Summary</a></li>
-<li><a href="#performance-log">Full Per-File Log</a></li>
+<li><a href="#summary">Summary</a></li>
+<li><a href="#integrity">Integrity Checks</a></li>
+<li><a href="#speed">Speed Comparison</a></li>
+<li><a href="#files-overview">Files Overview</a></li>
+<li><a href="#per-file-log">Full Per-File Log</a></li>
+<li><a href="#run-details">Run Details</a></li>
 </ol>
 </div>
 <div class="sidebar-footer"><button type="button" class="print-btn" onclick="window.print()">Print / Save as PDF</button><a class="top-link" href="#top">Back to top &uarr;</a></div>
 </nav>
 <main class="main" id="main-content"><a id="top"></a>
-<header class="hero"><div class="eyebrow">Autopsy Ingest Report</div><h1>BLAKE3 Hash Verification Report</h1><p class="hero-subtitle">%(primary_label)s &middot; hash values, verification and performance measurements for the evidence processed during this ingest job.</p></header>
-<section id="executive-summary"><h2>Executive Summary</h2>
+<header class="hero"><div class="eyebrow">Autopsy Ingest Report</div><h1>Optimized BLAKE3 Hash Verification Report</h1><p class="hero-subtitle">Hash values, integrity verification and performance measurements for all items processed during this ingest job.</p></header>
+
+<section id="summary"><h2>Summary</h2>
 <div class="stat-strip">
 <div class="stat"><div class="stat-label">Evidence Status</div><div class="status-line"><span class="status-main %(evidence_status_class)s">%(evidence_status)s</span><span class="status-detail">%(evidence_status_detail)s</span></div></div>
-<div class="stat"><div class="stat-label">Self-Test</div><div class="status-line"><span class="status-main %(self_test_class)s">%(self_test_status)s</span><span class="status-detail">%(self_test_detail)s</span></div></div>
-<div class="stat"><div class="stat-label">Hashing Speed</div><div class="status-line"><span class="status-main">%(total_time_display)s</span><span class="status-detail">%(hashing_speed_detail)s</span></div></div>
-<div class="stat"><div class="stat-label">Errors / Skipped Files</div><div class="status-line"><span class="status-main %(issues_class)s">%(error_count)s errors, %(skipped_count)s skipped</span><span class="status-detail">%(issues_detail)s</span></div></div>
+<div class="stat"><div class="stat-label">Result</div><div class="status-line"><span class="status-main %(result_class)s">%(result_main)s</span><span class="status-detail">%(result_detail)s</span></div></div>
+<div class="stat"><div class="stat-label">Files Hashed</div><div class="status-line"><span class="status-main">%(success_count)s</span><span class="status-detail">%(error_count)s errors &middot; %(skipped_count)s skipped</span></div></div>
+<div class="stat"><div class="stat-label">Hashing Speed</div><div class="status-line"><span class="status-main">%(hashing_speed_main)s</span><span class="status-detail">%(hashing_speed_detail)s</span></div></div>
 </div>
 </section>
-<section id="run-configuration"><h2>Run Configuration</h2><p class="section-note">How this run was configured (thesis Tables 7 and 8) and its accuracy and completeness (Equations 13 and 14).</p>
-<div class="panel"><table class="table-kv">
-<tr><th>Configuration</th><td>%(primary_label)s</td></tr>
-<tr><th>Policy</th><td>%(configuration_description)s</td></tr>
-<tr><th>Buffer tiers</th><td>%(buffer_tiers_text)s</td></tr>
-<tr><th>Trial block</th><td>%(trial_block)s</td></tr>
-<tr><th>Autopsy file ingest threads</th><td>%(ingest_threads)s</td></tr>
-<tr><th>Verification passes</th><td>%(verification_text)s</td></tr>
-<tr><th>Readable files in the data source</th><td>%(readable_files)s</td></tr>
-<tr><th>Report completeness (Eq. 14)</th><td>%(completeness)s</td></tr>
-<tr><th>Digest agreement with baseline BLAKE3 (Eq. 13)</th><td>%(agreement)s</td></tr>
-<tr><th>Run CPU utilization (Eq. 5, files)</th><td>%(average_cpu)s</td></tr>
-<tr><th>Recovered problems</th><td>%(recovery_text)s</td></tr>
-<tr><th>BLAKE3 artifacts</th><td>%(artifacts_text)s</td></tr>
-<tr><th>Trials CSV</th><td>%(trials_csv)s</td></tr>
+
+<section id="integrity"><h2>Integrity Checks</h2><p class="section-note">Verification controls applied during ingest. All checks must pass for the reported digests to be considered reliable.</p>
+<div class="panel"><table><thead><tr><th style="width:26%%">Check</th><th style="width:16%%">Result</th><th>What it confirms</th></tr></thead><tbody>
+<tr><td><strong>Engine self-test</strong></td><td><span class="badge %(self_test_badge)s">%(self_test_main)s</span><span class="role">%(self_test_detail)s</span></td><td>The hashing engine reproduced the official BLAKE3 test vectors before any evidence was processed, confirming a correct implementation.</td></tr>
+<tr><td><strong>Standard BLAKE3 cross-check</strong></td><td><span class="badge %(baseline_badge)s">%(baseline_main)s</span><span class="role">%(baseline_detail)s</span></td><td>Each file was independently re-hashed with a standard single-threaded BLAKE3 implementation. The optimized and standard digests must be identical; any difference is recorded as an error.</td></tr>
+<tr><td><strong>Evidence warm-up consistency</strong></td><td><span class="badge %(warmup_badge)s">%(warmup_main)s</span><span class="role">%(warmup_detail)s</span></td><td>The evidence source was read once before the timed pass so that disk caching does not distort timing. The digests from both reads must match.</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="speed"><h2>Speed Comparison</h2><p class="section-note">%(speed_comparison_note)s</p>
+<div class="panel"><table><thead><tr><th>Algorithm</th><th class="num">Files</th><th class="num">Total Time</th><th class="num">Throughput</th><th class="num">Avg CPU</th><th class="num">Peak Memory</th><th>Result</th></tr></thead><tbody>
+%(comparison_rows)s
+</tbody></table><div class="legend"><span><i class="dot-green"></i>%(primary_name)s faster</span><span><i class="dot-gray"></i>Equivalent</span><span><i class="dot-red"></i>Other algorithm faster</span></div></div>
+</section>
+
+<section id="files-overview"><h2>Files Overview</h2><p class="section-note">Breakdown of hashed evidence by category, and any files that were skipped.</p>
+<div class="two-col">
+<div class="panel"><p class="panel-title">Evidence Categories</p><table><thead><tr><th>Category</th><th class="num">Successfully Hashed</th></tr></thead><tbody>
+%(category_rows)s
+</tbody></table></div>
+<div class="panel"><p class="panel-title">Files Skipped</p><table><thead><tr><th>Reason</th><th class="num">Count</th></tr></thead><tbody>
+%(skip_rows)s
+</tbody></table></div>
+</div>
+</section>
+
+<section id="per-file-log"><h2>Full Per-File Log</h2><p class="section-note">%(per_file_log_note)s</p>
+<div class="panel"><table class="log"><thead><tr><th>Item</th><th class="num">Size</th><th class="num">Time</th><th class="num">Throughput</th><th class="num">CPU</th><th class="num">Peak Memory</th><th>Status</th></tr></thead>
+%(detail_rows)s
 </table></div>
 </section>
-<section id="architecture"><h2>Integrity &amp; Verification</h2>
-<div class="stat-strip">
-<div class="stat"><div class="stat-label">Engine Startup Self-Test</div><div class="status-line"><span class="status-main %(self_test_class)s">%(self_test_status)s</span><span class="status-detail">%(self_test_detail)s</span></div></div>
-<div class="stat"><div class="stat-label">Baseline BLAKE3 Cross-Check</div><div class="status-line"><span class="status-main %(baseline_main_class)s">%(baseline_match_headline)s</span><span class="status-detail">%(baseline_match_summary)s</span></div></div>
-<div class="stat"><div class="stat-label">Evidence Cache Warm-Up</div><div class="status-line"><span class="status-main %(warmup_main_class)s">%(warmup_main)s</span><span class="status-detail">%(warmup_detail)s</span></div></div>
-</div>
-<div class="panel"><table><thead><tr><th>Check</th><th>Status</th><th>What it confirms</th></tr></thead><tbody>
-<tr><td><strong>Published-vector startup test</strong></td><td><span class="badge %(self_test_badge)s">%(self_test_status)s</span></td><td>Confirms the correct BLAKE3 engine is actually running, by checking it against a known, official test value before any evidence is touched.</td></tr>
-<tr><td><strong>Baseline BLAKE3 cross-check</strong></td><td><span class="badge %(baseline_badge)s">%(baseline_match_headline)s<span class="status-detail">%(baseline_match_summary)s</span></span></td><td>%(integrity_scope_text)s</td></tr>
-<tr><td><strong>Evidence cache warm-up consistency</strong></td><td><span class="badge %(warmup_badge)s">%(warmup_main)s<span class="status-detail">%(warmup_detail)s</span></span></td><td>Makes sure the timing numbers aren't skewed by disk caching. The evidence is read once to warm the cache, then read again for the timed digest, and the two digests must match.</td></tr>
+
+<section id="run-details"><h2>Run Details</h2><p class="section-note">Technical settings and quality measures for this run, recorded for reproducibility.</p>
+<div class="panel"><table class="table-kv"><colgroup><col style="width:32%%"><col></colgroup><tbody>
+<tr class="kv-group"><th colspan="2">Configuration</th></tr>
+<tr><th>Configuration</th><td>%(configuration_name)s</td></tr>
+<tr><th>Processing method</th><td>%(configuration_description)s</td></tr>
+<tr><th>Buffer size check</th><td>%(buffer_check_text)s</td></tr>
+<tr><th>CPU instruction set / hashing threads</th><td>%(engine_text)s</td></tr>
+<tr><th>Autopsy ingest threads</th><td>%(ingest_threads)s</td></tr>
+<tr><th>Verification passes</th><td>%(verification_text)s</td></tr>
+<tr class="kv-group"><th colspan="2">Run Quality</th></tr>
+<tr><th>Readable files in the data source</th><td>%(readable_files)s</td></tr>
+<tr><th>Report completeness</th><td>%(completeness)s</td></tr>
+<tr><th>Digest agreement with standard BLAKE3</th><td>%(agreement)s</td></tr>
+<tr><th>Average CPU utilization (files)</th><td>%(average_cpu)s</td></tr>
+<tr><th>Autopsy stored MD5 comparison</th><td>%(autopsy_md5_summary)s</td></tr>
+<tr><th>Autopsy stored SHA-256 comparison</th><td>%(autopsy_sha256_summary)s</td></tr>
+<tr class="kv-group"><th colspan="2">Output</th></tr>
+<tr><th>Full per-file hash list</th><td>%(file_list_name)s</td></tr>
 </tbody></table></div>
-<h3>Engine Configuration</h3>
-<p class="section-note">Describes how the evaluated configuration was run.</p>
-<div class="panel"><table class="table-kv"><tr><th>SIMD dispatch</th><td>%(simd)s</td></tr><tr><th>Maximum native threads</th><td>%(threads)s</td></tr></table></div>
 </section>
-<section id="algorithm-comparison"><h2>Speed Comparison</h2><p class="section-note">%(speed_comparison_note)s</p><div class="panel"><table><thead><tr><th>Algorithm</th><th>Profile</th><th>Files</th><th>Total Time</th><th>Throughput</th><th>Avg CPU</th><th>Peak Memory</th><th>Single-run ratio (pass order differs)</th><th>Role</th></tr></thead><tbody>%(comparison_rows)s</tbody></table><div class="legend"><span><i class="dot-green"></i>Evaluated configuration faster</span><span><i class="dot-gray"></i>Equivalent performance</span><span><i class="dot-red"></i>Comparison algorithm faster</span></div></div></section>
-<section id="evidence-source"><h2>Evidence Source Result</h2><p class="section-note">Full-source digest for the complete evidence source, alongside the same independently computed reference algorithms.</p><div class="panel"><table><thead><tr><th>Algorithm</th><th>Role</th><th>Execution Time</th><th>Throughput</th><th>Digest</th></tr></thead><tbody><tr class="primary-row"><td class="algorithm">%(primary_label)s</td><td>Timed pass after the untimed warm-up</td><td>%(evidence_time)s</td><td>%(evidence_rate)s</td><td class="digest">%(evidence_digest)s</td></tr>%(evidence_reference_rows)s</tbody></table><table class="table-kv"><tr><th>SIMD dispatch</th><td>%(simd)s</td></tr><tr><th>Maximum native threads</th><td>%(threads)s</td></tr><tr><th>Engine CPU utilization</th><td>%(evidence_cpu)s</td></tr><tr><th>Engine peak memory</th><td>%(evidence_rss)s</td></tr></table></div></section>
-<section id="benchmark-scope"><h2>Benchmark Details</h2><p class="section-note">Raw counts and cumulative figures underlying the summary and speed comparison above.</p>
-<h3>Coverage</h3>
-<div class="panel"><table class="table-kv"><tr><th>Successfully hashed files</th><td>%(success_count)s</td></tr><tr><th>Data included</th><td>%(file_bytes)s</td></tr><tr><th>Errors</th><td>%(error_count)s</td></tr><tr><th>Files not listed in the per-file table</th><td>%(omitted)s (all files are in the file list CSV and in every total)</td></tr></table></div>
-<h3>Cross-Algorithm Verification</h3>
-<p class="section-note">How many files each verification pass processed, and whether baseline BLAKE3 agreed with the evaluated digest.</p>
-<div class="panel"><table class="table-kv"><tr><th>Baseline BLAKE3 completed</th><td>%(baseline_count)s files</td></tr><tr><th>Baseline digest verification</th><td>%(baseline_match_summary)s</td></tr><tr><th>SHA-256 completed</th><td>%(sha256_count)s files</td></tr><tr><th>MD5 completed</th><td>%(md5_count)s files</td></tr></table></div>
-<h3>Autopsy Stored-Hash Reconciliation</h3>
-<p class="section-note">Comparison against hashes Autopsy already had on file, where another ingest module had populated them.</p>
-<div class="panel"><table class="table-kv"><tr><th>Stored Autopsy SHA-256 checks</th><td>%(autopsy_sha256_summary)s</td></tr><tr><th>Stored Autopsy MD5 checks</th><td>%(autopsy_md5_summary)s</td></tr></table></div>
-<h3>%(primary_label)s Performance (files only)</h3>
-<p class="section-note">Files only, excluding the evidence source.</p>
-<div class="panel"><table class="table-kv"><tr><th>Cumulative end-to-end time</th><td>%(file_time)s</td></tr><tr><th>Aggregate throughput (Eq. 1)</th><td>%(aggregate_rate)s</td></tr><tr><th>CPU utilization (Eq. 5)</th><td>%(average_cpu)s</td></tr><tr><th>Peak memory (Eq. 6)</th><td>%(peak_rss)s</td></tr></table></div>
-</section>
-<section id="file-summary"><h2>File-by-File Summary</h2><p class="section-note">Breakdown of hashed evidence by category, and any files that were skipped.</p><div class="stat-strip">
-<div class="stat"><div class="stat-label">Successfully Hashed</div><div class="stat-value">%(success_count)s</div></div>
-<div class="stat"><div class="stat-label">Errors</div><div class="stat-value">%(error_count)s</div></div>
-<div class="stat"><div class="stat-label">Skipped</div><div class="stat-value">%(skipped_count)s</div></div>
-<div class="stat"><div class="stat-label">Aggregate Throughput</div><div class="stat-value">%(aggregate_rate)s</div></div>
-</div><div class="panel"><h3>Evidence Categories</h3><table><thead><tr><th>Category</th><th>Successfully Hashed</th></tr></thead><tbody>%(category_rows)s</tbody></table><h3>Files Skipped</h3><table><thead><tr><th>Reason</th><th>Count</th></tr></thead><tbody>%(skip_rows)s</tbody></table></div></section>
-<section id="performance-log"><h2>Full Per-File Log</h2><p class="section-note">%(per_file_log_note)s</p><div class="total-summary"><div class="total-summary-heading">Successfully Hashed Files <span>%(primary_label)s</span></div><div class="stat-strip"><div class="stat"><div class="stat-label">Files Hashed</div><div class="stat-value">%(success_count)s</div></div><div class="stat"><div class="stat-label">Data Processed</div><div class="stat-value">%(file_bytes)s</div></div><div class="stat"><div class="stat-label">End-to-End Time</div><div class="stat-value emphasis">%(file_time_seconds)s</div></div><div class="stat"><div class="stat-label">Throughput</div><div class="stat-value emphasis">%(aggregate_rate)s</div></div><div class="stat"><div class="stat-label">Average CPU</div><div class="stat-value">%(average_cpu)s</div></div><div class="stat"><div class="stat-label">Peak Memory</div><div class="stat-value">%(peak_rss)s</div></div></div></div><h3>Individual File Results</h3><p class="section-note">%(table_note)s</p><div class="panel"><table><thead><tr><th>File</th><th>Category</th><th>Bytes</th><th>Evaluated Digest</th><th>Baseline BLAKE3</th><th>Match</th><th>MD5</th><th>SHA-256</th><th>End-to-End ms</th><th>MiB/s</th><th>CPU %%</th><th>Peak Memory</th><th>Status</th></tr></thead><tbody>%(detail_rows)s</tbody></table></div></section>
-<div class="footer">This report documents hashing results, integrity controls, and performance measurements produced during Autopsy ingest.</div>
+<div class="footer">This report documents hash values, integrity verification and performance measurements recorded during Autopsy ingest.</div>
 </main>
 </div>
 <script>
@@ -4140,89 +4246,47 @@ section{margin-top:22px}
             "case_name": _escape(case_name),
             "examiner": _escape(examiner),
             "generated": _escape(generated),
-            "integrity_scope_text": integrity_scope_text,
-            "speed_comparison_note": speed_comparison_note,
-            "per_file_log_note": per_file_log_note,
             "evidence_status": _escape(evidence_status),
             "evidence_status_class": evidence_status_class,
             "evidence_status_detail": _escape(evidence_status_detail),
-            "total_time_display": _escape(_format_ms(optimized_totals["elapsed_ms"])),
-            "hashing_speed_detail": hashing_speed_detail,
-            "self_test_status": self_test_status,
-            "self_test_class": self_test_class,
-            "self_test_detail": _escape(self_test_detail),
+            "result_main": result_main,
+            "result_class": result_class,
+            "result_detail": _escape(result_detail),
+            "success_count": _format_count(success_count),
+            "error_count": _format_count(error_count),
+            "skipped_count": _format_count(skipped_count),
+            "hashing_speed_main": _escape(hashing_speed_main),
+            "hashing_speed_detail": _escape(hashing_speed_detail),
+            "self_test_main": self_test_main,
             "self_test_badge": self_test_badge,
-            "issues_class": issues_class,
-            "issues_detail": _escape(issues_detail),
-            "warmup_main": warmup_main,
-            "warmup_detail": warmup_detail,
-            "warmup_badge": warmup_badge,
-            "warmup_main_class": warmup_main_class,
+            "self_test_detail": _escape(self_test_detail),
+            "baseline_main": baseline_main,
             "baseline_badge": baseline_badge,
-            "baseline_match_headline": baseline_main_headline,
-            "baseline_main_class": baseline_main_class,
-            "baseline_match_summary": (
-                "%d matched / %d mismatched" % (baseline_matches, baseline_mismatches)
-            ),
-            "baseline_count": integrity_comparisons,
-            "threads": _cell(evidence, "threads_used", "N/A"),
-            "simd": _cell(evidence, "simd_tier", "Native runtime dispatch"),
-            "aggregate_rate": _escape(_format_rate(aggregate_rate)),
-            "comparison_rows": comparison_rows_html,
-            "success_count": success_count,
-            "sha256_count": reference_counts["sha256"],
-            "md5_count": reference_counts["md5"],
-            "autopsy_sha256_summary": "%d available; %d matched; %d mismatched" % (
-                autopsy_check_counts["sha256"]["available"],
-                autopsy_check_counts["sha256"]["matches"],
-                autopsy_check_counts["sha256"]["mismatches"],
-            ),
-            "autopsy_md5_summary": "%d available; %d matched; %d mismatched" % (
-                autopsy_check_counts["md5"]["available"],
-                autopsy_check_counts["md5"]["matches"],
-                autopsy_check_counts["md5"]["mismatches"],
-            ),
-            "evidence_time": _escape(_format_ms(evidence.get("end_to_end_elapsed_ms"))),
-            "evidence_rate": _escape(_format_rate(_numeric(evidence, "throughput_mb_s"))),
-            "evidence_digest": evidence_digest,
-            "evidence_reference_rows": "".join(evidence_reference_rows),
-            "evidence_cpu": _escape(_format_percent(
-                evidence.get("cpu_utilization_percent")
-            )),
-            "evidence_rss": (
-                _format_mib(evidence_rss_numeric)
-                if evidence_rss_numeric is not None else "N/A"
-            ),
-            "file_bytes": _escape(_format_bytes(file_bytes)),
-            "file_time": _escape(_format_ms(file_elapsed_ms)),
-            "file_time_seconds": _escape(_format_seconds(file_elapsed_ms)),
-            "average_cpu": ("%.2f %%" % average_cpu) if average_cpu is not None else "N/A",
-            "peak_rss": _format_mib(peak_rss) if peak_rss is not None else "N/A",
-            "error_count": error_count,
-            "skipped_count": skipped_count,
-            "table_note": _escape(table_note),
-            "artifacts_text": artifacts_text,
-            "omitted": stats.get("rows_omitted", 0),
-            "category_rows": "".join(category_rows),
-            "skip_rows": "".join(skip_rows),
-            "detail_rows": "".join(detail_rows) if detail_rows else "<tr><td colspan='13'>No file rows recorded.</td></tr>",
-            "primary_label": _escape(primary_label),
+            "baseline_detail": baseline_detail,
+            "warmup_main": warmup_main,
+            "warmup_badge": warmup_badge,
+            "warmup_detail": _escape(warmup_detail),
+            "speed_comparison_note": speed_comparison_note,
+            "comparison_rows": "".join(comparison_rows),
+            "primary_name": _escape(primary_name),
+            "category_rows": "\n".join(category_rows),
+            "skip_rows": "\n".join(skip_rows),
+            "per_file_log_note": per_file_log_note,
+            "detail_rows": "\n".join(detail_rows) if detail_rows else
+                           "<tbody><tr><td colspan='7'>No items recorded.</td></tr></tbody>",
+            "configuration_name": _escape(_configuration_name(code)),
             "configuration_description": _escape(_configuration_description(code)),
-            "buffer_tiers_text": _escape(buffer_tiers_text),
-            "trial_block": _escape(stats.get("trial_block", 0) or "0 (not a measured trial)"),
-            "ingest_threads": _escape(stats.get("ingest_threads", "") or "unknown"),
-            "verification_text": (
-                "baseline BLAKE3, MD5 and SHA-256 in separate full passes after hashing"
-                if stats.get("verification_passes") else "turned off"),
-            "readable_files": _escape(run.get("readable_files", "") or "unknown"),
-            "completeness": _escape(_format_percent(run.get("completeness_percent"))
-                                    if run.get("completeness_percent") not in ("", None)
-                                    else "N/A"),
-            "agreement": _escape(_format_percent(run.get("digest_agreement_percent"))
-                                 if run.get("digest_agreement_percent") not in ("", None)
-                                 else "N/A (no baseline BLAKE3 comparison in this run)"),
-            "trials_csv": _escape(trials_csv),
-            "recovery_text": _escape(recovery_text),
+            "buffer_check_text": _escape(buffer_check_text),
+            "engine_text": engine_text,
+            "ingest_threads": _escape(stats.get("ingest_threads", "") or "Unknown"),
+            "verification_text": _escape(verification_text),
+            "readable_files": readable_text,
+            "completeness": _escape(completeness_text),
+            "agreement": _escape(agreement_text),
+            "average_cpu": ("%.2f %%" % average_cpu) if average_cpu is not None else "N/A",
+            "autopsy_md5_summary": _autopsy_summary("md5"),
+            "autopsy_sha256_summary": _autopsy_summary("sha256"),
+            "file_list_name": _escape(file_list_name or "Not written"),
         }
 
         stats["optimized_job_totals"] = optimized_totals

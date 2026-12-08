@@ -948,6 +948,7 @@ def run_configuration_trials(
             for path, size, result in zip(files, sizes, results):
                 per_file.append({"trial_block": block, "condition": configuration["code"],
                                  "size_bytes": size, "size_tier": size_tier(size),
+                                 "category": classify_format(_item_name(path)),
                                  "engine_ms": result.get("elapsed_ms"),
                                  "threads": result.get("threads_used"),
                                  "buffer_bytes": result.get("chunk_size")})
@@ -1034,6 +1035,8 @@ def run_configuration_trials(
         "references": references,
         "amdahl": amdahl,
         "size_tiers": _size_tier_table(per_file, codes),
+        "groups": {"category": _group_table(per_file, codes, "category"),
+                   "size_tier": _group_table(per_file, codes, "size_tier")},
         "warnings": warnings,
         "runs": runs,
         "file_paths": [_item_label(p) for p in files],
@@ -1054,6 +1057,80 @@ def _size_tier_table(per_file: List[Dict[str, Any]], codes: Sequence[str]) -> Li
                 row[code] = round(mib / seconds, 1) if seconds > 0 else None
         rows.append(row)
     return rows
+
+
+def _group_table(per_file: List[Dict[str, Any]], codes: Sequence[str], key: str,
+                 time_key: str = "engine_ms", run_key: Sequence[str] = ("trial_block",)
+                 ) -> List[Dict[str, Any]]:
+    """Files, data and throughput (MiB/s) per configuration for each group of ``key``.
+
+    ``files``/``bytes`` describe one run of the file set (the largest seen), and
+    throughput is the summed data over the summed time of every run of that
+    configuration, so batch estimates add up to the exact batch times.
+    """
+    rows = []
+    for group in sorted({str(r.get(key, "")) for r in per_file}):
+        members = [r for r in per_file if str(r.get(key, "")) == group]
+        per_run: Dict[Tuple[Any, ...], List[Dict[str, Any]]] = {}
+        for record in members:
+            run = (record.get("condition"),) + tuple(record.get(k) for k in run_key)
+            per_run.setdefault(run, []).append(record)
+        largest = max(per_run.values(), key=len) if per_run else []
+        row: Dict[str, Any] = {"group": group, "files": len(largest),
+                               "bytes": sum(int(r.get("size_bytes") or 0) for r in largest)}
+        for code in codes:
+            items = [r for r in members if r.get("condition") == code and r.get(time_key)]
+            if items:
+                mib = sum(int(r.get("size_bytes") or 0) for r in items) / MIB
+                seconds = sum(float(r[time_key]) for r in items) / 1000.0
+                row[code] = round(mib / seconds, 3) if seconds > 0 else None
+        rows.append(row)
+    return rows
+
+
+def read_autopsy_file_lists(paths: Sequence[os.PathLike[str] | str]) -> Dict[str, Any]:
+    """Per-file lists written by the Autopsy module (``*_files.csv``), grouped for analysis.
+
+    Returns, per data source, the category and size-range tables of
+    ``_group_table`` built from the end-to-end time of every hashed file, plus
+    the lists that could not be used (written by a module version without the
+    configuration and trial-block columns).
+    """
+    records: Dict[str, List[Dict[str, Any]]] = {}
+    skipped: List[str] = []
+    for path in paths:
+        try:
+            with open(path, newline="", encoding="utf-8-sig") as source:
+                rows = list(csv.DictReader(source))
+        except (OSError, csv.Error) as exc:
+            skipped.append("%s (%s)" % (os.path.basename(str(path)), exc))
+            continue
+        if not rows or "configuration" not in rows[0]:
+            skipped.append("%s (no configuration column; written by an older module)"
+                           % os.path.basename(str(path)))
+            continue
+        for row in rows:
+            if row.get("source_kind") != "File" or row.get("status") != "ok":
+                continue
+            elapsed = _float_or_none(row.get("end_to_end_elapsed_ms"))
+            size = _float_or_none(row.get("size_bytes"))
+            code = str(row.get("configuration", "")).upper()
+            if elapsed is None or size is None or code not in AUTOPSY_CONFIGURATIONS:
+                continue
+            records.setdefault(str(row.get("data_source_name", "")), []).append({
+                "condition": code, "trial_block": row.get("trial_block", ""),
+                "list": os.path.basename(str(path)), "size_bytes": int(size),
+                "size_tier": size_tier(int(size)), "category": row.get("category") or "Other",
+                "end_to_end_ms": elapsed})
+    sources = {}
+    for name, items in records.items():
+        codes = [c for c in AUTOPSY_CONFIGURATIONS if any(r["condition"] == c for r in items)]
+        sources[name] = {
+            "category": _group_table(items, codes, "category", "end_to_end_ms", ("trial_block", "list")),
+            "size_tier": _group_table(items, codes, "size_tier", "end_to_end_ms", ("trial_block", "list")),
+            "runs": len({(r["condition"], r["trial_block"], r["list"]) for r in items}),
+        }
+    return {"data_sources": sources, "skipped": skipped}
 
 
 def planned_read_bytes(sizes: Sequence[int], trials: int, warmups: int,
