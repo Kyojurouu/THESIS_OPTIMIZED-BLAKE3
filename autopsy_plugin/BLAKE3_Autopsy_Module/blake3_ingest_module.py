@@ -1921,11 +1921,14 @@ def _category(name):
 
 def _get_artifact_type(blackboard):
     try:
+        # New type name so the "Optimized BLAKE3" display name also applies in
+        # a case that already has the older V4 type (Autopsy keeps the first
+        # display name it saw for a type name).
         return blackboard.getOrAddArtifactType(
-            "BLAKE3_HASH_RESULT_V4", "BLAKE3 Hash (Optimized)"
+            "BLAKE3_HASH_RESULT_V6", "Optimized BLAKE3"
         )
     except _CATCHABLE:
-        return blackboard.getArtifactType("BLAKE3_HASH_RESULT_V4")
+        return blackboard.getArtifactType("BLAKE3_HASH_RESULT_V6")
 
 
 def _attribute(blackboard, name, display, value):
@@ -1940,20 +1943,43 @@ def _attribute(blackboard, name, display, value):
     return BlackboardAttribute(attribute_type, MODULE_NAME, str(value))
 
 
+# Result-table columns, in display order. New attribute type names (V6) so the
+# column headings below are used even in a case that already holds the older
+# BLAKE3_V4 / V5 attribute types (Autopsy keeps the first display name it saw).
 ARTIFACT_FIELDS = (
-    ("BLAKE3_V4_DIGEST", "BLAKE3 Hash Digest"),
-    ("BLAKE3_V4_SIZE", "File Size"),
-    ("BLAKE3_V4_E2E_MS", "End-to-End Time"),
-    ("BLAKE3_V4_ENGINE_MS", "Engine Time"),
-    ("BLAKE3_V4_MBPS", "End-to-End Throughput"),
-    ("BLAKE3_V4_CPU", "Engine CPU Utilization"),
-    ("BLAKE3_V4_RSS", "Engine Peak Memory"),
-    ("BLAKE3_V4_SIMD", "SIMD Dispatch"),
-    ("BLAKE3_V4_THREADS", "Native BLAKE3 Threads"),
-    ("BLAKE3_V5_CONFIG", "Configuration"),
-    ("BLAKE3_V4_IO", "Engine I/O Strategy"),
-    ("BLAKE3_V4_CATEGORY", "Evidence Category"),
+    ("BLAKE3_V6_DIGEST", "BLAKE3 Hash Digest"),
+    ("BLAKE3_V6_SIZE", "File Size"),
+    ("BLAKE3_V6_TIME", "Time"),
+    ("BLAKE3_V6_THROUGHPUT", "Throughput"),
+    ("BLAKE3_V6_CPU", "CPU"),
+    ("BLAKE3_V6_PEAK_MEMORY", "Peak Memory"),
+    ("BLAKE3_V6_SIMD", "SIMD Dispatch"),
+    ("BLAKE3_V6_THREADS", "Threads"),
+    ("BLAKE3_V6_CATEGORY", "Evidence Category"),
+    ("BLAKE3_V6_DATA_SOURCE", "Data Source"),
 )
+
+
+# Instruction sets reported in the SIMD Dispatch column, highest first. Each
+# entry: (normalized token searched for, text displayed).
+_SIMD_INSTRUCTION_SETS = (
+    ("avx512", "avx-512"),
+    ("avx2", "avx2"),
+    ("sse41", "sse4.1"),
+    ("sse2", "sse2"),
+    ("neon", "neon"),
+)
+
+
+def _simd_instruction_set(value):
+    """Only the instruction set from the engine's SIMD report, e.g. "avx2"."""
+    text = str(value or "").lower()
+    for character in ("-", "_", ".", " "):
+        text = text.replace(character, "")
+    for token, label in _SIMD_INSTRUCTION_SETS:
+        if token in text:
+            return label
+    return "N/A"
 
 
 def _artifact_values(row):
@@ -1964,15 +1990,13 @@ def _artifact_values(row):
         str(row.get("digest", "")),
         _format_bytes(row.get("size_bytes", 0)),
         _format_ms(row.get("end_to_end_elapsed_ms", "")),
-        _format_ms(row.get("engine_elapsed_ms", "")),
         _format_rate(row.get("throughput_mb_s", "")),
         _format_percent(cpu_value) if str(cpu_value) not in ("N/A", "", "None") else "N/A",
         _format_mib(rss_value) if str(rss_value) not in ("N/A", "", "None") else "N/A",
-        str(row.get("simd_tier", "")),
+        _simd_instruction_set(row.get("simd_tier", "")),
         str(row.get("threads_used", "")),
-        str(row.get("configuration_label", "")),
-        str(row.get("io_strategy", "streamed IPC")),
         str(row.get("category", "Other")),
+        str(row.get("data_source_name", "") or "N/A"),
     ]
 
 
@@ -4155,7 +4179,6 @@ th{position:static}
 <section id="summary"><h2>Summary</h2>
 <div class="stat-strip">
 <div class="stat"><div class="stat-label">Evidence Status</div><div class="status-line"><span class="status-main %(evidence_status_class)s">%(evidence_status)s</span><span class="status-detail">%(evidence_status_detail)s</span></div></div>
-<div class="stat"><div class="stat-label">Result</div><div class="status-line"><span class="status-main %(result_class)s">%(result_main)s</span><span class="status-detail">%(result_detail)s</span></div></div>
 <div class="stat"><div class="stat-label">Files Hashed</div><div class="status-line"><span class="status-main">%(success_count)s</span><span class="status-detail">%(error_count)s errors &middot; %(skipped_count)s skipped</span></div></div>
 <div class="stat"><div class="stat-label">Hashing Speed</div><div class="status-line"><span class="status-main">%(hashing_speed_main)s</span><span class="status-detail">%(hashing_speed_detail)s</span></div></div>
 </div>
