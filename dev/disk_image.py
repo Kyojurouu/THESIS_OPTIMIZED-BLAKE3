@@ -26,6 +26,7 @@ content bytes, the same value Autopsy's module produces for that file.
 from __future__ import annotations
 
 import os
+import time
 import re
 from collections import deque
 from dataclasses import dataclass, field
@@ -220,11 +221,38 @@ class ImageEntry:
 class EntryStream:
     """Binary stream over one entry's content (``readinto`` / ``read``)."""
 
+    SPARSE_FLAG = 0x40      # TSK_FS_ATTR_SPARSE
+
     def __init__(self, entry: ImageEntry) -> None:
         self.entry = entry
         fs = entry.image.file_systems[entry.fs_index][2]
         self._file = fs.open_meta(inode=entry.meta_addr)
         self._offset = 0
+        # Where the stored data ends. Past the initialized size of an NTFS attribute, and in a
+        # sparse attribute (for example $BadClus:$Bad), there is no data on disk: its content
+        # is zeros, which The Sleuth Kit gives Autopsy as zero bytes. pytsk3 can return nothing
+        # there, so those bytes are filled with zeros, as Autopsy reads them.
+        self._zeros_from: Optional[int] = None
+        self._sparse = False
+        try:
+            for attribute in self._file:
+                info = attribute.info
+                if entry.attr_type is not None and (int(info.type) != int(entry.attr_type)
+                                                    or int(info.id) != int(entry.attr_id)):
+                    continue
+                if entry.attr_type is None and int(info.type) not in (128, 1, 0x1100):   # default data stream
+                    continue
+                self._sparse = bool(int(info.flags) & self.SPARSE_FLAG)
+                nrd = getattr(info, "nrd", None)
+                initialized = getattr(nrd, "initsize", None) if nrd is not None else None
+                if initialized is not None and 0 <= int(initialized) < entry.size:
+                    self._zeros_from = int(initialized)
+                break
+        except Exception:
+            pass
+
+    def _no_stored_data(self, position: int) -> bool:
+        return self._sparse or (self._zeros_from is not None and position >= self._zeros_from)
 
     def read(self, size: int = -1) -> bytes:
         remaining = self.entry.size - self._offset
@@ -232,10 +260,17 @@ class EntryStream:
             size = remaining
         if size <= 0:
             return b""
-        if self.entry.attr_type is not None:
-            data = self._file.read_random(self._offset, size, self.entry.attr_type, self.entry.attr_id)
-        else:
-            data = self._file.read_random(self._offset, size)
+        try:
+            if self.entry.attr_type is not None:
+                data = self._file.read_random(self._offset, size, self.entry.attr_type, self.entry.attr_id)
+            else:
+                data = self._file.read_random(self._offset, size)
+        except (IOError, OSError):
+            if not self._no_stored_data(self._offset):
+                raise
+            data = b""
+        if len(data) < size and self._no_stored_data(self._offset + len(data)):
+            data = bytes(data) + bytes(size - len(data))   # unwritten region: zeros
         self._offset += len(data)
         return data
 
@@ -527,8 +562,12 @@ def hash_image_contents(
     progress: ProgressCallback = None,
     cancel: Any = None,
     session: Any = None,
+    only: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Hash every file inside one disk image with the engine, as the Autopsy module does.
+
+    ``only``: hash just these files (their virtual paths, as in the records); used to time the
+    algorithms on a sample that fits in memory.
 
     Optimized BLAKE3 uses configuration C4 (adaptive buffer, batching of files
     below 32 MiB, physical-core threads from 32 MiB); the optional extras use
@@ -538,6 +577,9 @@ def hash_image_contents(
     from optimized_blake3 import (EngineSession, OperationCancelled, TABLE8_BY_CODE)
 
     image, entries, skipped = list_contents(image_path)
+    if only is not None:
+        wanted = set(only)
+        entries = [e for e in entries if e.path in wanted]
     own_session = session is None
     session = session or EngineSession()
     extras = [a for a in extra_algorithms if ALGORITHM_CONFIGURATIONS.get(a)]
@@ -552,8 +594,43 @@ def hash_image_contents(
             "elapsed_ms": None, "method": "", "inside_image": image.path,
             "inner_path": entry.inner_path, "kind": entry.kind, "allocated": entry.allocated,
         })
+    algorithm_seconds: Dict[str, float] = {}
+    data_bytes = sum(e.size for e in entries)
+    warm = False
+    if extras:
+        from optimized_blake3 import available_memory_bytes
+        free = available_memory_bytes()
+        warm = free is None or data_bytes <= free // 2
+    if warm:
+        total += max(1, data_bytes)          # the untimed read is about one more pass of work
+    last_report = [0.0]
+
+    def report(message: str, force: bool = False) -> None:
+        now = time.perf_counter()
+        if progress and (force or now - last_report[0] >= 0.1):
+            last_report[0] = now
+            progress(message, min(1.0, done / total))
+
     try:
+        if warm:
+            # Untimed read of every file first, so each timed pass starts from the same
+            # cache state (as hash_paths does); skipped when the files cannot fit in memory.
+            for entry in entries:
+                if cancel is not None and cancel.is_set():
+                    raise OperationCancelled("hashing cancelled by user")
+                try:
+                    with entry.open() as stream:
+                        while True:
+                            chunk = stream.read(8 * 1024 * 1024)
+                            if not chunk:
+                                break
+                            done += len(chunk)
+                            report("%s: loading the files into memory" % os.path.basename(image.path))
+                except Exception:
+                    pass
+            done = max(1, data_bytes)
         for algorithm in algorithms:
+            pass_started = time.perf_counter()
             configuration = TABLE8_BY_CODE[ALGORITHM_CONFIGURATIONS[algorithm]]
             label = configuration["label"]
             pending = [i for i, r in enumerate(records) if r["status"] in ("pending", "ok")]
@@ -597,6 +674,7 @@ def hash_image_contents(
                     progress("%s · %s: %d of %d files" % (os.path.basename(image.path), label,
                                                          min(start + 64, len(pending)), len(pending)),
                              min(1.0, done / total))
+            algorithm_seconds[algorithm] = round(time.perf_counter() - pass_started, 4)
         engine = dict(session.engine_info)
     finally:
         if own_session:
@@ -605,9 +683,11 @@ def hash_image_contents(
         image.close()
     summary.update(files=len(records), ok=sum(1 for r in records if r["status"] == "ok"),
                    files_bytes=sum(r["size_bytes"] for r in records), skipped=skipped, engine=engine,
+                   algorithm_seconds=algorithm_seconds,
                    explanation=space_explanation(summary["size_bytes"],
                                                  sum(r["size_bytes"] for r in records)))
-    return {"image": summary, "files": records, "algorithms": algorithms}
+    return {"image": summary, "files": records, "algorithms": algorithms,
+            "algorithm_seconds": algorithm_seconds}
 
 
 def hash_with_image_contents(
@@ -631,7 +711,18 @@ def hash_with_image_contents(
 
     images = [str(Path(p).resolve()) for p in paths
               if include_contents and is_disk_image(p) and not is_later_segment(p)]
-    split = 0.5 if images else 1.0
+    # Progress is shared by the amount of data: the selected files first, then the files
+    # inside each image (estimated by the image's size until it is read).
+    def size_of(path: str) -> int:
+        try:
+            return max(1, os.path.getsize(path))
+        except OSError:
+            return 1
+
+    selected_weight = sum(size_of(str(p)) for p in paths)
+    image_weights = [size_of(image) for image in images]
+    whole = float(selected_weight + sum(image_weights))
+    split = selected_weight / whole
 
     def first(message: str, fraction: float) -> None:
         if progress:
@@ -647,7 +738,8 @@ def hash_with_image_contents(
     for number, image in enumerate(images):
         def inner(message: str, fraction: float, n: int = number) -> None:
             if progress:
-                progress(message, split + (1 - split) * (n + fraction) / len(images))
+                before = selected_weight + sum(image_weights[:n])
+                progress(message, (before + image_weights[n] * fraction) / whole)
         try:
             contents = hash_image_contents(image, extra_algorithms=extra_algorithms,
                                            progress=inner, cancel=cancel)
@@ -656,6 +748,9 @@ def hash_with_image_contents(
             continue
         report["files"].extend(contents["files"])
         report["disk_images"].append(contents["image"])
+        totals = report.setdefault("image_algorithm_seconds", {})
+        for algorithm, seconds in contents.get("algorithm_seconds", {}).items():
+            totals[algorithm] = round(totals.get(algorithm, 0.0) + seconds, 4)
     report["image_contents_seconds"] = round(_time.perf_counter() - started, 4)
     files = report["files"]
     report["file_count"] = len(files)

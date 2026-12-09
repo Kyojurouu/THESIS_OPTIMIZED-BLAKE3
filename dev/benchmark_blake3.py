@@ -42,6 +42,7 @@ from optimized_blake3 import (
     _open_source,
     _source_size,
     READ_AHEAD,
+    ENGINE_READ_AHEAD,
     describe_stream_transfer,
     detected_simd_tier,
     logical_cpu_count,
@@ -172,8 +173,24 @@ Multithreading. Speedups of multithreaded configurations are interpreted with
 Amdahl's Law (Eq. 11); the parallel portion P implied by each observed
 speedup is obtained by solving Eq. 11 for P.
 
-Stability. A configuration whose CV exceeds 10 %, or whose mean time is below
-10 ms, is flagged for re-measurement.
+Measurement. Untimed warm-up blocks come first; the last one measures how long
+one pass over the file set takes. When a pass is shorter than 0.5 s, every
+configuration repeats the pass back to back in each trial until the trial
+lasts at least 0.5 s, and the trial's execution time is the median pass (the
+same number of passes for every configuration). Short passes would otherwise
+be decided by timer resolution and operating-system interruptions.
+
+Outlier trials. A trial block is set aside when the time of any configuration
+in it is a slow outlier: a modified z-score above 3.5 (Iglewicz and Hoaglin:
+0.6745 x (t - median) / MAD over that configuration's blocks) and at least 5 %
+above that configuration's median, for example when an antivirus scan or a
+background task interrupted it. Fast trials are never set aside. Each block set aside is
+replaced by a new block, up to one third of the planned trials, so the analysis
+uses the planned number of clean, paired trial blocks. Blocks set aside are
+kept in the run file with the reason and are counted in the report.
+
+Stability. A configuration whose CV exceeds 10 %, or whose measured trial time
+is below 10 ms, is flagged for re-measurement.
 
 Correctness gate. Every measured execution must reproduce the expected digest;
 any disagreement aborts the benchmark instead of producing timing results.
@@ -684,6 +701,11 @@ DEFAULT_TRIALS = 30
 DEFAULT_WARMUPS = 1
 CV_LIMIT_PERCENT = 10.0
 SHORT_MEASUREMENT_MS = 10.0
+TARGET_TRIAL_MS = 500.0           # a trial repeats short passes until it lasts this long
+MAX_PASSES_PER_TRIAL = 25
+OUTLIER_Z = 3.5                   # modified z-score (Iglewicz and Hoaglin)
+OUTLIER_MIN_EXCESS = 0.05         # and at least 5 % slower than the median
+MAX_REPLACEMENT_SHARE = 1.0 / 3   # replacement blocks, as a share of the planned trials
 
 ProgressCallback = Optional[Callable[[str, float], None]]
 
@@ -746,7 +768,7 @@ def _format_duration(seconds: float) -> str:
     return "%d h %d min" % (hours, rest // 60)
 
 
-def _summarize_condition(runs: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _summarize_condition(runs: List[Dict[str, Any]], passes: int = 1) -> Dict[str, Any]:
     elapsed = [run["elapsed_ms"] for run in runs]
     throughput = [run["throughput_mib_s"] for run in runs]
     cpu = [run["cpu_percent"] for run in runs if run.get("cpu_percent") is not None]
@@ -758,7 +780,7 @@ def _summarize_condition(runs: List[Dict[str, Any]]) -> Dict[str, Any]:
         "cpu_percent": describe(cpu),
         "peak_rss_mib": describe(rss),
         "stable": (time_stats["cv_percent"] or 0.0) <= CV_LIMIT_PERCENT
-        and (time_stats["mean"] or 0.0) >= SHORT_MEASUREMENT_MS,
+        and (time_stats["mean"] or 0.0) * max(1, passes) >= SHORT_MEASUREMENT_MS,
     }
 
 
@@ -796,11 +818,12 @@ def _paired_times(runs: List[Dict[str, Any]], keys: Sequence[str]) -> Dict[str, 
     return {key: [table[key][r] for r in rounds] for key in keys}
 
 
-def _warnings_for(summary: Dict[str, Dict[str, Any]], labels: Dict[str, str]) -> List[str]:
+def _warnings_for(summary: Dict[str, Dict[str, Any]], labels: Dict[str, str],
+                  passes: int = 1) -> List[str]:
     warnings = []
     for key, item in summary.items():
         stats = item["elapsed_ms"]
-        if stats["mean"] is not None and stats["mean"] < SHORT_MEASUREMENT_MS:
+        if stats["mean"] is not None and stats["mean"] * max(1, passes) < SHORT_MEASUREMENT_MS:
             warnings.append("%s: mean below %.0f ms; timer and sampling noise dominate — "
                             "use a larger input." % (labels[key], SHORT_MEASUREMENT_MS))
         if stats["cv_percent"] is not None and stats["cv_percent"] > CV_LIMIT_PERCENT:
@@ -814,6 +837,36 @@ def _warnings_for(summary: Dict[str, Dict[str, Any]], labels: Dict[str, str]) ->
 # ─────────────────────────────────────────────────────────────────────────────
 
 DEFAULT_CONFIGURATION_CODES = tuple(c["code"] for c in TABLE8_CONFIGURATIONS)
+
+
+def outlier_blocks(runs: Sequence[Dict[str, Any]], z_limit: float = OUTLIER_Z) -> Dict[int, str]:
+    """Trial blocks in which some configuration's time is an outlier, with the reason.
+
+    Modified z-score (Iglewicz and Hoaglin, 1993): 0.6745 (x - median) / MAD, computed
+    per configuration over its trial blocks. Robust to the outliers it looks for,
+    unlike a z-score built on the mean and standard deviation.
+    """
+    by_condition: Dict[str, List[Dict[str, Any]]] = {}
+    for run in runs:
+        by_condition.setdefault(run["condition"], []).append(run)
+    flagged: Dict[int, str] = {}
+    for condition, items in by_condition.items():
+        if len(items) < 5:
+            continue
+        times = [float(r["elapsed_ms"]) for r in items]
+        median = statistics.median(times)
+        mad = statistics.median(abs(t - median) for t in times)
+        if mad <= 0:
+            continue
+        for run, value in zip(items, times):
+            score = 0.6745 * (value - median) / mad
+            # Slow side only: an interruption makes a trial slower, never faster. The 5 %
+            # floor keeps tiny wobbles from counting when the trials agree very closely.
+            if (score > z_limit and value >= median * (1.0 + OUTLIER_MIN_EXCESS)
+                    and run["trial_block"] not in flagged):
+                flagged[run["trial_block"]] = ("%s took %.1f ms against a median of %.1f ms (modified z = %.1f)"
+                                               % (run["label"], value, median, score))
+    return flagged
 
 
 def _evidence_items(paths: Sequence[Any]) -> List[Any]:
@@ -909,10 +962,13 @@ def run_configuration_trials(
 
     runs: List[Dict[str, Any]] = []
     per_file: List[Dict[str, Any]] = []
+    passes = 1
+    warmup_pass_ms: Dict[str, float] = {}
     with EngineSession(engine_command) as session:
         engine_info = dict(session.engine_info)
 
-        def execute(configuration: Dict[str, Any], block: int, position: int, warmup: bool) -> None:
+        def one_pass(configuration: Dict[str, Any]) -> Tuple[float, List[Dict[str, Any]]]:
+            """One timed pass over the file set; aborts on a wrong or missing digest."""
             _check_cancel(cancel)
             results = session.hash_set(files, configuration)
             # Same definition as the Autopsy module's file_hashing_ms: the sum of
@@ -925,54 +981,110 @@ def run_configuration_trials(
                     raise RuntimeError("%s produced a wrong or missing digest for %s (%s); results "
                                        "discarded" % (configuration["label"], _item_name(path),
                                                       result.get("message") or result.get("digest")))
-            cpu_total = cpu_count = 0.0
-            for result in results:
-                if result.get("cpu_utilization_percent") is not None:
-                    samples = max(1, int(result.get("cpu_samples") or 1))
-                    cpu_total += float(result["cpu_utilization_percent"]) * samples
-                    cpu_count += samples
-            rss = [r["peak_rss_mb"] for r in results if r.get("peak_rss_mb") is not None]
-            tracker.step("%s · %s %d" % (configuration["label"], "warm-up" if warmup else "trial", block))
+            return elapsed_s, results
+
+        def execute(configuration: Dict[str, Any], block: int, position: int, warmup: bool) -> None:
             if warmup:
+                elapsed_s, _results = one_pass(configuration)
+                warmup_pass_ms[configuration["code"]] = elapsed_s * 1000.0
+                tracker.step("%s · warm-up %d" % (configuration["label"], block))
                 return
+            measured = [one_pass(configuration) for _ in range(passes)]
+            ordered = sorted(range(len(measured)), key=lambda k: measured[k][0])
+            median_index = ordered[len(ordered) // 2]
+            times = [m[0] for m in measured]
+            elapsed_s = statistics.median(times)
+            cpu_total = cpu_count = 0.0
+            rss: List[float] = []
+            for _elapsed, results in measured:
+                for result in results:
+                    if result.get("cpu_utilization_percent") is not None:
+                        samples = max(1, int(result.get("cpu_samples") or 1))
+                        cpu_total += float(result["cpu_utilization_percent"]) * samples
+                        cpu_count += samples
+                    if result.get("peak_rss_mb") is not None:
+                        rss.append(result["peak_rss_mb"])
+            tracker.step("%s · trial %d" % (configuration["label"], block))
             runs.append({
                 "trial_block": block, "position": position, "condition": configuration["code"],
                 "label": configuration["label"], "files": len(files), "total_bytes": total_bytes,
                 "elapsed_ms": round(elapsed_s * 1000.0, 3),
+                "passes": passes,
+                "pass_ms": ";".join("%.3f" % (t * 1000.0) for t in times),
                 "throughput_mib_s": round(throughput_mib_s(total_bytes, elapsed_s), 3),
                 "cpu_percent": round(cpu_total / cpu_count, 3) if cpu_count else None,
                 "cpu_samples": int(cpu_count),
                 "peak_rss_mib": max(rss) if rss else None,
                 "requests": len(files) if not configuration["batching"] else None,
+                "excluded": False, "exclusion_reason": "",
             })
-            for path, size, result in zip(files, sizes, results):
+            for path, size, result in zip(files, sizes, measured[median_index][1]):
                 per_file.append({"trial_block": block, "condition": configuration["code"],
                                  "size_bytes": size, "size_tier": size_tier(size),
+                                 "category": classify_format(_item_name(path)),
                                  "engine_ms": result.get("elapsed_ms"),
                                  "threads": result.get("threads_used"),
                                  "buffer_bytes": result.get("chunk_size")})
 
-        for block in range(1, warmups + 1):
-            for position, configuration in enumerate(chosen, 1):
-                execute(configuration, block, position, True)
-        for block in range(1, trials + 1):
+        def run_block(block: int) -> None:
             shift = (block - 1) % len(chosen)
             order = chosen[shift:] + chosen[:shift]  # rotated per trial block
             for position, configuration in enumerate(order, 1):
                 execute(configuration, block, position, False)
 
+        for block in range(1, warmups + 1):
+            for position, configuration in enumerate(chosen, 1):
+                execute(configuration, block, position, True)
+        # Repeat short passes so each trial lasts at least TARGET_TRIAL_MS. The count
+        # comes from the fastest configuration's last warm-up pass (so even its trials
+        # are long enough) and is the same for every configuration: like for like.
+        if warmup_pass_ms:
+            fastest = min(warmup_pass_ms.values())
+            passes = max(1, min(MAX_PASSES_PER_TRIAL, int(math.ceil(TARGET_TRIAL_MS / max(fastest, 0.01)))))
+        for block in range(1, trials + 1):
+            run_block(block)
+        # Replace trial blocks interrupted by an outside event (modified z-score > OUTLIER_Z).
+        limit = max(3, int(math.ceil(trials * MAX_REPLACEMENT_SHARE)))
+        replacements = 0
+        next_block = trials + 1
+        while True:
+            flagged = outlier_blocks(runs)
+            clean = sorted({r["trial_block"] for r in runs} - set(flagged))
+            if len(clean) >= trials or replacements >= limit:
+                break
+            tracker.total += len(codes)
+            run_block(next_block)
+            next_block += 1
+            replacements += 1
+
     for path, mtime in snapshot.items():
         if os.stat(path).st_mtime_ns != mtime:
             raise RuntimeError("file changed during the evaluation: %s" % path)
 
+    flagged = outlier_blocks(runs)
+    clean_blocks = sorted({r["trial_block"] for r in runs} - set(flagged))
+    if len(clean_blocks) >= trials:
+        kept_blocks = set(clean_blocks[:trials])
+    else:   # not enough clean blocks even after replacements: keep the planned blocks, say so
+        kept_blocks = set(range(1, trials + 1))
+    excluded_blocks = []
+    for block in sorted({r["trial_block"] for r in runs} - kept_blocks):
+        reason = flagged.get(block, "replaced block not needed")
+        excluded_blocks.append({"trial_block": block, "reason": reason})
+        for run in runs:
+            if run["trial_block"] == block:
+                run.update(excluded=True, exclusion_reason=reason)
+    kept = [r for r in runs if not r["excluded"]]
+    per_file = [r for r in per_file if r["trial_block"] in kept_blocks]
+
     labels = {c["code"]: c["label"] for c in chosen}
-    summary = {code: _summarize_condition([r for r in runs if r["condition"] == code])
+    summary = {code: _summarize_condition([r for r in kept if r["condition"] == code], passes)
                for code in codes}
     for code in codes:
         summary[code]["label"] = labels[code]
         summary[code]["kind"] = "reference" if code.startswith("R") else "blake3"
         summary[code]["configuration"] = TABLE8_BY_CODE[code]
-    paired = _paired_times(runs, codes)
+    paired = _paired_times(kept, codes)
     technique = [code for code in ("C1", "C2", "C3", "C4") if code in codes]
     comparisons = _comparisons(paired, [("technique", "C0", code) for code in technique], seed=0)
     references = []
@@ -989,7 +1101,10 @@ def run_configuration_trials(
             amdahl[comparison["candidate"]] = {
                 "threads": cores, "observed_speedup": comparison["speedup"],
                 "parallel_fraction": amdahl_parallel_fraction(comparison["speedup"], cores)}
-    warnings = _warnings_for(summary, labels)
+    warnings = _warnings_for(summary, labels, passes)
+    if len(clean_blocks) < trials:
+        warnings.append("Only %d of %d trial blocks were free of outliers after %d replacement blocks; the "
+                        "planned blocks were analyzed as recorded." % (len(clean_blocks), trials, replacements))
     if engine_info.get("note"):
         warnings.append(engine_info["note"])
     if trials < DEFAULT_TRIALS:
@@ -1009,6 +1124,15 @@ def run_configuration_trials(
         "engine": engine_info,
         "design": {
             "trials_per_configuration": trials, "warmup_blocks": warmups,
+            "passes_per_trial": passes,
+            "trial_time": ("median of %d back-to-back passes (warm-up pass %.1f ms; target %.0f ms per trial)"
+                           % (passes, min(warmup_pass_ms.values()), TARGET_TRIAL_MS) if passes > 1 and warmup_pass_ms
+                           else "one pass"),
+            "outlier_rule": "trial blocks where any configuration is a slow outlier (modified z-score above "
+                            "%.1f and at least %.0f %% above its median) are replaced, up to %d replacement blocks"
+                            % (OUTLIER_Z, OUTLIER_MIN_EXCESS * 100, limit),
+            "excluded_blocks": excluded_blocks,
+            "replacement_blocks": replacements,
             "order": "rotated in each trial block", "pairing": "by trial block",
             "timing_scope": "sum of the timed requests for the whole file set, each after an untimed "
                             "warm-up read, batch round trips counted once — the Autopsy module's "
@@ -1019,6 +1143,8 @@ def run_configuration_trials(
             "transfer": "adaptive configurations: %s (engine reads with its Table 7 buffer); "
                         "read-ahead %s — same rules as the Autopsy module"
                         % (describe_stream_transfer(), "on" if READ_AHEAD else "off"),
+            "engine_read_ahead": ("on: C1 and C4 read the next Table 7 buffer while the current one is "
+                                  "hashed (BLAKE3_ENGINE_READ_AHEAD)" if ENGINE_READ_AHEAD else "off"),
         },
         "workload": {
             "files": len(files), "total_bytes": total_bytes,
@@ -1034,6 +1160,8 @@ def run_configuration_trials(
         "references": references,
         "amdahl": amdahl,
         "size_tiers": _size_tier_table(per_file, codes),
+        "groups": {"category": _group_table(per_file, codes, "category"),
+                   "size_tier": _group_table(per_file, codes, "size_tier")},
         "warnings": warnings,
         "runs": runs,
         "file_paths": [_item_label(p) for p in files],
@@ -1054,6 +1182,80 @@ def _size_tier_table(per_file: List[Dict[str, Any]], codes: Sequence[str]) -> Li
                 row[code] = round(mib / seconds, 1) if seconds > 0 else None
         rows.append(row)
     return rows
+
+
+def _group_table(per_file: List[Dict[str, Any]], codes: Sequence[str], key: str,
+                 time_key: str = "engine_ms", run_key: Sequence[str] = ("trial_block",)
+                 ) -> List[Dict[str, Any]]:
+    """Files, data and throughput (MiB/s) per configuration for each group of ``key``.
+
+    ``files``/``bytes`` describe one run of the file set (the largest seen), and
+    throughput is the summed data over the summed time of every run of that
+    configuration, so batch estimates add up to the exact batch times.
+    """
+    rows = []
+    for group in sorted({str(r.get(key, "")) for r in per_file}):
+        members = [r for r in per_file if str(r.get(key, "")) == group]
+        per_run: Dict[Tuple[Any, ...], List[Dict[str, Any]]] = {}
+        for record in members:
+            run = (record.get("condition"),) + tuple(record.get(k) for k in run_key)
+            per_run.setdefault(run, []).append(record)
+        largest = max(per_run.values(), key=len) if per_run else []
+        row: Dict[str, Any] = {"group": group, "files": len(largest),
+                               "bytes": sum(int(r.get("size_bytes") or 0) for r in largest)}
+        for code in codes:
+            items = [r for r in members if r.get("condition") == code and r.get(time_key)]
+            if items:
+                mib = sum(int(r.get("size_bytes") or 0) for r in items) / MIB
+                seconds = sum(float(r[time_key]) for r in items) / 1000.0
+                row[code] = round(mib / seconds, 3) if seconds > 0 else None
+        rows.append(row)
+    return rows
+
+
+def read_autopsy_file_lists(paths: Sequence[os.PathLike[str] | str]) -> Dict[str, Any]:
+    """Per-file lists written by the Autopsy module (``*_files.csv``), grouped for analysis.
+
+    Returns, per data source, the category and size-range tables of
+    ``_group_table`` built from the end-to-end time of every hashed file, plus
+    the lists that could not be used (written by a module version without the
+    configuration and trial-block columns).
+    """
+    records: Dict[str, List[Dict[str, Any]]] = {}
+    skipped: List[str] = []
+    for path in paths:
+        try:
+            with open(path, newline="", encoding="utf-8-sig") as source:
+                rows = list(csv.DictReader(source))
+        except (OSError, csv.Error) as exc:
+            skipped.append("%s (%s)" % (os.path.basename(str(path)), exc))
+            continue
+        if not rows or "configuration" not in rows[0]:
+            skipped.append("%s (no configuration column; written by an older module)"
+                           % os.path.basename(str(path)))
+            continue
+        for row in rows:
+            if row.get("source_kind") != "File" or row.get("status") != "ok":
+                continue
+            elapsed = _float_or_none(row.get("end_to_end_elapsed_ms"))
+            size = _float_or_none(row.get("size_bytes"))
+            code = str(row.get("configuration", "")).upper()
+            if elapsed is None or size is None or code not in AUTOPSY_CONFIGURATIONS:
+                continue
+            records.setdefault(str(row.get("data_source_name", "")), []).append({
+                "condition": code, "trial_block": row.get("trial_block", ""),
+                "list": os.path.basename(str(path)), "size_bytes": int(size),
+                "size_tier": size_tier(int(size)), "category": row.get("category") or "Other",
+                "end_to_end_ms": elapsed})
+    sources = {}
+    for name, items in records.items():
+        codes = [c for c in AUTOPSY_CONFIGURATIONS if any(r["condition"] == c for r in items)]
+        sources[name] = {
+            "category": _group_table(items, codes, "category", "end_to_end_ms", ("trial_block", "list")),
+            "size_tier": _group_table(items, codes, "size_tier", "end_to_end_ms", ("trial_block", "list")),
+            "runs": len({(r["condition"], r["trial_block"], r["list"]) for r in items}),
+        }
+    return {"data_sources": sources, "skipped": skipped}
 
 
 def planned_read_bytes(sizes: Sequence[int], trials: int, warmups: int,

@@ -1044,6 +1044,99 @@ def _reusable_buffer(size: int) -> bytearray:
     return buffer
 
 
+# Engine-side read-ahead for the adaptive buffer (C1, C4) on the data stream.
+# Without it the engine alternates: read one buffer from the pipe, hash it, read
+# the next. The sender then waits while the engine hashes, and the time is
+# transfer + hashing. With it, a second thread fills the next Table 7 buffer
+# while the current one is hashed (BLAKE3 releases the GIL for inputs of 2 KiB
+# and more), so the time approaches the larger of the two. Large Table 7
+# buffers only pay off this way: hashed after the read, a buffer bigger than
+# the CPU cache is read back from RAM. Digests are unchanged: the bytes reach
+# the hasher in the same order. BLAKE3_ENGINE_READ_AHEAD=0 turns it off (for
+# an ablation run).
+ENGINE_READ_AHEAD = (os.environ.get("BLAKE3_ENGINE_READ_AHEAD", "1").strip().lower()
+                     not in ("0", "false", "no", "off"))
+ENGINE_READ_AHEAD_DEPTH = 2              # buffers being read while one is hashed
+ENGINE_READ_AHEAD_MIN_BYTES = 2 * MIB     # below this a request is a few buffers at most
+
+
+class _StreamReadAhead:
+    """One long-lived reader thread and reusable buffers for the --server stream.
+
+    A thread per request would cost a thread start for every file; the buffers
+    are allocated once per size, like _reusable_buffer.
+    """
+
+    def __init__(self) -> None:
+        self._jobs: "queue.Queue[tuple]" = queue.Queue()
+        self._thread: Optional[threading.Thread] = None
+        self._buffers: Dict[int, List[bytearray]] = {}
+
+    def _buffer_set(self, size: int) -> List[bytearray]:
+        buffers = self._buffers.get(size)
+        if buffers is None:
+            buffers = self._buffers[size] = [bytearray(max(1, size))
+                                             for _ in range(ENGINE_READ_AHEAD_DEPTH + 1)]
+        return buffers
+
+    def _loop(self) -> None:
+        while True:
+            stream, size_bytes, free, full = self._jobs.get()
+            remaining = size_bytes
+            try:
+                while remaining > 0:
+                    buffer = free.get()
+                    count = stream.readinto(memoryview(buffer)[:min(len(buffer), remaining)])
+                    if not count:
+                        break                      # short read: the caller reports it
+                    remaining -= count
+                    full.put((buffer, count))
+                full.put((None, 0))
+            except BaseException as exc:           # handed to the hashing thread
+                full.put((exc, 0))
+
+    def update(self, hasher: Any, stream: BinaryIO, size_bytes: int, chunk_size: int) -> int:
+        """Hash exactly ``size_bytes`` of ``stream``; returns the bytes hashed.
+
+        The reader has always finished with the stream when this returns, so
+        the next request header is read from the right position.
+        """
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._loop, name="blake3-read-ahead", daemon=True)
+            self._thread.start()
+        free: "queue.Queue[bytearray]" = queue.Queue()
+        full: "queue.Queue[Tuple[Any, int]]" = queue.Queue()
+        for buffer in self._buffer_set(chunk_size):
+            free.put(buffer)
+        self._jobs.put((stream, size_bytes, free, full))
+        total = 0
+        failure: Optional[BaseException] = None
+        while True:
+            item, count = full.get()
+            if isinstance(item, BaseException):
+                raise item
+            if item is None:
+                break
+            if failure is None:
+                try:
+                    hasher.update(memoryview(item)[:count])
+                    total += count
+                except BaseException as exc:       # keep draining so the stream stays in step
+                    failure = exc
+            free.put(item)
+        if failure is not None:
+            raise failure
+        return total
+
+
+_READ_AHEAD = _StreamReadAhead()
+
+
+def _uses_engine_read_ahead(config: "TechniqueConfig", size_bytes: int, chunk_size: int) -> bool:
+    return (ENGINE_READ_AHEAD and config.adaptive_buffer
+            and size_bytes >= max(ENGINE_READ_AHEAD_MIN_BYTES, 2 * chunk_size))
+
+
 def _update_from_stream(
     hasher: Any, stream: BinaryIO, size_bytes: int, chunk_size: int,
     progress: ByteProgress = None, cancel: Optional[threading.Event] = None,
@@ -1124,13 +1217,22 @@ def hash_stream_profile(
 
     ``reuse_buffer=True`` refills one buffer per size instead of allocating a
     new buffer for every request (used by the Autopsy stream server).
+
+    The adaptive profiles (C1, C4) read the next buffer while the current one
+    is hashed for inputs of ENGINE_READ_AHEAD_MIN_BYTES and more (see
+    _StreamReadAhead; BLAKE3_ENGINE_READ_AHEAD=0 turns it off).
     """
     profile = str(profile).lower()
     backend = "blake3 native extension"
     backend_version = str(getattr(_blake3_module, "__version__", "unknown"))
+    read_ahead = False
     if profile in STREAM_CONFIG_PROFILES:
         config = CONFIGS_BY_KEY[STREAM_CONFIG_PROFILES[profile]]
         policy = stream_policy_for_config(config, size_bytes, threads=threads)
+        read_ahead = _uses_engine_read_ahead(config, size_bytes, policy.chunk_size)
+        if read_ahead:
+            policy = replace(policy, pipelined=True,
+                             strategy=policy.strategy.replace("(stream)", "(stream, read-ahead)"))
         if workload == "latency" and policy.max_threads > 2:
             policy = replace(policy, max_threads=2)
         threads_for_hasher = policy.max_threads
@@ -1154,14 +1256,17 @@ def hash_stream_profile(
     else:
         raise ValueError("unsupported hashing profile: %s" % profile)
 
-    buffer = _reusable_buffer(policy.chunk_size) if reuse_buffer else None
+    buffer = _reusable_buffer(policy.chunk_size) if reuse_buffer and not read_ahead else None
     sampler = _MetricSampler(collect_metrics)
     actual, digest, error = 0, "", None
     with sampler:
         try:
             hasher = hasher_factory()
-            actual = _update_from_stream(hasher, stream, size_bytes, policy.chunk_size,
-                                         buffer=buffer)
+            if read_ahead:
+                actual = _READ_AHEAD.update(hasher, stream, size_bytes, policy.chunk_size)
+            else:
+                actual = _update_from_stream(hasher, stream, size_bytes, policy.chunk_size,
+                                             buffer=buffer)
             if actual != size_bytes:
                 error = "short read: expected %d bytes, received %d" % (size_bytes, actual)
             else:
@@ -2104,14 +2209,15 @@ def _small_file_task(path: str) -> Dict[str, Any]:
         chunk = adaptive_chunk_size(expected)
         started = time.perf_counter()
         hasher = _blake3_module.blake3(max_threads=1)
+        view = memoryview(_reusable_buffer(chunk))
         total = 0
         with open(path, "rb", buffering=0) as source:
             while True:
-                block = source.read(chunk)
-                if not block:
+                count = source.readinto(view)
+                if not count:
                     break
-                hasher.update(block)
-                total += len(block)
+                hasher.update(view[:count])
+                total += count
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         if total != expected:
             return {"status": "error", "error": "short read: expected %d bytes, read %d"
