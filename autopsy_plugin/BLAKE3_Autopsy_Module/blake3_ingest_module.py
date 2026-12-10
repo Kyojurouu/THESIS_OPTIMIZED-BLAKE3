@@ -42,6 +42,8 @@ Test switches (environment variables, tuning only):
                          batching still follows Table 8 (32 files per request)
   BLAKE3_PROGRESS_INTERVAL  seconds between progress messages in the Ingest
                          Inbox (300; 0 turns them off)
+  BLAKE3_LIVE_POST_INTERVAL  seconds between live postings of hashed files to
+                         "Optimized BLAKE3" during ingest (5; 0 = only at the end)
 
   BLAKE3_POST_ARTIFACTS  0 = do not post BLAKE3 artifacts to the case (for
                          repeated trial runs on one case; timings unaffected)
@@ -250,6 +252,9 @@ BATCH_WINDOW = _environment_integer("BLAKE3_BATCH_WINDOW", 32)
 PENDING_CHUNK_FILES = _environment_integer("BLAKE3_PENDING_CHUNK", 2000)
 # Seconds between Ingest Inbox progress messages (0 = none).
 PROGRESS_INTERVAL_S = _environment_integer("BLAKE3_PROGRESS_INTERVAL", 300, minimum=0)
+# Seconds between live postings of hashed files to "Optimized BLAKE3" in Data
+# Artifacts while the ingest job is still running (0 = post only at the end).
+LIVE_POST_INTERVAL_S = _environment_integer("BLAKE3_LIVE_POST_INTERVAL", 5, minimum=0)
 # Files at or above this size bypass the batch queue and use the single-file
 # path so they can benefit from native tree parallelism in the sidecar.
 # Must match BLAKE3_SMALL_FILE_LIMIT set on the sidecar process.
@@ -1134,6 +1139,9 @@ class _BLAKE3ReportListener(PropertyChangeListener):
 
     def _finalize(self):
         try:
+            # Let the live poster finish its current batch, so the final flush
+            # below posts only what is left and the report counts every artifact.
+            _stop_live_posting(self.job_id, self.data_source_id)
             _flush_artifacts(self.job_id, self.data_source_id)
             with _JOBS_LOCK:
                 stats = _job(self.job_id)
@@ -2144,6 +2152,122 @@ def _flush_artifacts(job_id, data_source_id):
         ))
 
 
+# ── Live posting to "Optimized BLAKE3" during ingest ────────────────────────
+# Hashed files are shown under Data Artifacts while the job runs. Posting starts
+# when the data source ingest module begins processing: in a streaming ingest
+# that happens only after Autopsy has finished adding the data source, so the
+# write-lock deadlock of 4.22.1 during image import (see _queue_artifact) is
+# avoided. Before that, results wait in the spool as before. Every few seconds a
+# background thread takes the spooled results (and the evidence-source result
+# once it is ready) and posts them; the final flush posts whatever is left.
+_LIVE_POSTERS = {}
+
+
+def _start_live_posting(job_id, data_source_id, context):
+    if not POST_ARTIFACTS or LIVE_POST_INTERVAL_S <= 0:
+        return
+    key = (job_id, data_source_id)
+    with _JOBS_LOCK:
+        if key in _LIVE_POSTERS:
+            return
+        stop = threading.Event()
+        thread = threading.Thread(
+            target=_live_post_loop, args=(job_id, data_source_id, context, stop),
+            name="blake3-live-artifacts")
+        thread.setDaemon(True)
+        _LIVE_POSTERS[key] = {"stop": stop, "thread": thread}
+        _job(job_id)["live_artifact_posting"] = True
+    thread.start()
+
+
+def _stop_live_posting(job_id, data_source_id):
+    """Stop the live poster and wait until its current batch is posted."""
+    with _JOBS_LOCK:
+        poster = _LIVE_POSTERS.pop((job_id, data_source_id), None)
+    if poster is None:
+        return
+    poster["stop"].set()
+    try:
+        poster["thread"].join()
+    except _CATCHABLE:
+        pass
+
+
+def _live_post_loop(job_id, data_source_id, context, stop):
+    while not stop.isSet():
+        stop.wait(LIVE_POST_INTERVAL_S)
+        if stop.isSet():
+            break
+        if _is_cancelled(context):
+            # A cancelled job posts nothing more, as at the end of the job.
+            break
+        try:
+            _post_live_batch(job_id, data_source_id)
+        except _CATCHABLE as exc:
+            with _JOBS_LOCK:
+                _job(job_id).setdefault("live_post_errors", []).append(str(exc))
+
+
+def _post_live_batch(job_id, data_source_id):
+    """Post the results queued since the last batch; the spool restarts empty."""
+    sleuthkit_case = Case.getCurrentCase().getSleuthkitCase()
+    blackboard = sleuthkit_case.getBlackboard()
+    with _JOBS_LOCK:
+        stats = _job(job_id)
+        pending = [item for item in stats["pending_artifacts"] if item[0] == data_source_id]
+        stats["pending_artifacts"] = [item for item in stats["pending_artifacts"]
+                                      if item[0] != data_source_id]
+        spool = _ARTIFACT_SPOOLS.pop((job_id, data_source_id), None)
+        if spool is not None:
+            try:
+                spool["handle"].close()
+            except _CATCHABLE:
+                pass
+    if not pending and spool is None:
+        return
+
+    def post(content, values, object_id):
+        try:
+            _post_artifact(blackboard, content, values)
+            with _JOBS_LOCK:
+                stats["artifacts_posted"] += 1
+                stats["live_artifacts_posted"] = stats.get("live_artifacts_posted", 0) + 1
+        except _CATCHABLE as exc:
+            with _JOBS_LOCK:
+                stats["artifact_errors"].append({"object_id": object_id, "error": str(exc)})
+
+    for unused_source_id, content, values in pending:
+        try:
+            object_id = content.getId()
+        except _CATCHABLE:
+            object_id = None
+        post(content, values, object_id)
+    if spool is None:
+        return
+    handle = open(spool["path"], "r")
+    try:
+        for line in handle:
+            if not line.strip():
+                continue
+            object_id = None
+            try:
+                object_id, values = json.loads(line)
+                content = sleuthkit_case.getAbstractFileById(int(object_id))
+                if content is None:
+                    raise IOError("file id %s not found in the case database" % object_id)
+            except _CATCHABLE as exc:
+                with _JOBS_LOCK:
+                    stats["artifact_errors"].append({"object_id": object_id, "error": str(exc)})
+                continue
+            post(content, values, object_id)
+    finally:
+        handle.close()
+    try:
+        os.remove(spool["path"])
+    except _CATCHABLE:
+        pass
+
+
 def _safe_name(content):
     try:
         return str(content.getName())
@@ -2591,6 +2715,13 @@ class BLAKE3FileIngestModule(FileIngestModule):
             self._pending_files.append(file_obj)
             if len(self._pending_files) >= PENDING_CHUNK_FILES:
                 self._process_group(final=False)
+            elif POST_ARTIFACTS and LIVE_POST_INTERVAL_S > 0:
+                # Live display: hash (and verify) files as they arrive instead of
+                # holding up to PENDING_CHUNK_FILES, so they appear under
+                # "Optimized BLAKE3" during the job. Small files still go to the
+                # engine BATCH_WINDOW per request; a partly filled batch carries
+                # over to the next file, as in Table 8.
+                self._process_group(final=False)
 
         except _CATCHABLE as exc:
             _record_for(self, {
@@ -2879,6 +3010,16 @@ class BLAKE3DataSourceIngestModule(DataSourceIngestModule):
                     IngestMessage.MessageType.WARNING,
                     MODULE_NAME,
                     "Could not register automatic report completion listener: " + str(exc),
+                ))
+            # The data source is now fully added: show hashed files under
+            # "Optimized BLAKE3" while the job runs.
+            try:
+                _start_live_posting(self.job_id, self.data_source_id, self.context)
+            except _CATCHABLE as exc:
+                self.services.postMessage(IngestMessage.createMessage(
+                    IngestMessage.MessageType.WARNING,
+                    MODULE_NAME,
+                    "Could not start live posting of BLAKE3 results: " + str(exc),
                 ))
             try:
                 progress_bar.switchToDeterminate(100)
@@ -3735,6 +3876,24 @@ def _generate_report(job_id):
             hashing_speed_main = "N/A"
             hashing_speed_detail = "no files were hashed"
 
+        # Items hashed by Optimized BLAKE3: the readable files plus the evidence
+        # source (disk image), the same items listed under "Optimized BLAKE3" in
+        # Data Artifacts.
+        evidence_hashed = len([r for r in evidence_rows if r.get("status") == "ok"])
+        hashed_items = success_count + evidence_hashed
+        hashed_items_detail = "%s errors &middot; %s skipped" % (
+            _format_count(error_count), _format_count(skipped_count))
+        # Size of the disk image (the evidence source) for the summary.
+        image_size_bytes = evidence.get("size_bytes")
+        if image_size_bytes in (None, ""):
+            image_size_bytes = run.get("data_source_size_bytes")
+        if _number(image_size_bytes) is not None:
+            image_size_main = _format_bytes(image_size_bytes)
+            image_size_detail = "%s bytes &middot; %s" % (
+                _format_count(image_size_bytes), _escape(evidence_name))
+        else:
+            image_size_main = "N/A"
+            image_size_detail = "size of the disk image was not recorded"
         primary_name = _configuration_short_name(code)
         primary_algorithm = configuration["algorithm"]
 
@@ -4179,7 +4338,8 @@ th{position:static}
 <section id="summary"><h2>Summary</h2>
 <div class="stat-strip">
 <div class="stat"><div class="stat-label">Evidence Status</div><div class="status-line"><span class="status-main %(evidence_status_class)s">%(evidence_status)s</span><span class="status-detail">%(evidence_status_detail)s</span></div></div>
-<div class="stat"><div class="stat-label">Files Hashed</div><div class="status-line"><span class="status-main">%(success_count)s</span><span class="status-detail">%(error_count)s errors &middot; %(skipped_count)s skipped</span></div></div>
+<div class="stat"><div class="stat-label">Disk Image Size</div><div class="status-line"><span class="status-main">%(image_size_main)s</span><span class="status-detail">%(image_size_detail)s</span></div></div>
+<div class="stat"><div class="stat-label">Files Hashed</div><div class="status-line"><span class="status-main">%(hashed_items)s</span><span class="status-detail">%(hashed_items_detail)s</span></div></div>
 <div class="stat"><div class="stat-label">Hashing Speed</div><div class="status-line"><span class="status-main">%(hashing_speed_main)s</span><span class="status-detail">%(hashing_speed_detail)s</span></div></div>
 </div>
 </section>
@@ -4188,7 +4348,6 @@ th{position:static}
 <div class="panel"><table><thead><tr><th style="width:26%%">Check</th><th style="width:16%%">Result</th><th>What it confirms</th></tr></thead><tbody>
 <tr><td><strong>Engine self-test</strong></td><td><span class="badge %(self_test_badge)s">%(self_test_main)s</span><span class="role">%(self_test_detail)s</span></td><td>The hashing engine reproduced the official BLAKE3 test vectors before any evidence was processed, confirming a correct implementation.</td></tr>
 <tr><td><strong>Standard BLAKE3 cross-check</strong></td><td><span class="badge %(baseline_badge)s">%(baseline_main)s</span><span class="role">%(baseline_detail)s</span></td><td>Each file was independently re-hashed with a standard single-threaded BLAKE3 implementation. The optimized and standard digests must be identical; any difference is recorded as an error.</td></tr>
-<tr><td><strong>Evidence warm-up consistency</strong></td><td><span class="badge %(warmup_badge)s">%(warmup_main)s</span><span class="role">%(warmup_detail)s</span></td><td>The evidence source was read once before the timed pass so that disk caching does not distort timing. The digests from both reads must match.</td></tr>
 </tbody></table></div>
 </section>
 
@@ -4272,6 +4431,10 @@ th{position:static}
             "evidence_status": _escape(evidence_status),
             "evidence_status_class": evidence_status_class,
             "evidence_status_detail": _escape(evidence_status_detail),
+            "hashed_items": _format_count(hashed_items),
+            "hashed_items_detail": hashed_items_detail,
+            "image_size_main": _escape(image_size_main),
+            "image_size_detail": image_size_detail,
             "result_main": result_main,
             "result_class": result_class,
             "result_detail": _escape(result_detail),
