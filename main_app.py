@@ -2640,7 +2640,7 @@ class HashPage(Page):
             self._algo_panel.pack_forget()
             return
         seconds = timing["seconds"]
-        keys = [k for k in ALGORITHM_KEYS if k in seconds]
+        keys = [k for k in ("blake3", "blake3_standard", "sha256", "md5") if k in seconds]
         base = seconds.get("blake3")
         self._algo.clear()
         for key in keys:
