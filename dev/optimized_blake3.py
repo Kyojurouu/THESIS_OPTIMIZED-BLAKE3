@@ -14,6 +14,10 @@ ingest module (thesis Section 3.4):
 
     {"size": N, "profile": P}\n<exactly N raw bytes>
     {"batch": M, "requests": [{"size": N0, "profile": P0}, ...]}\n<N0 + N1 + ... bytes>
+    {"size": 0, "profile": P, "path": F, "expected_size": N}\n   (no body)
+
+The third form asks the engine to read the file F itself (a raw disk image)
+instead of receiving its bytes on the stream; see _serve_path.
 
 One compact JSON result line is returned per file, in request order. Profiles
 are listed in STREAM_PROFILES (C0-C4 engine profiles and the MD5 / SHA-256
@@ -138,6 +142,11 @@ class HashPolicy:
     # Read the next chunk on a background thread while the current one is hashed
     # (used when a file cannot be memory-mapped).
     pipelined: bool = False
+    # Reads kept in flight at once (queued reads, see _queued_read_update);
+    # 0 or 1 = not used.
+    queue_depth: int = 0
+    # Queued reads bypass the file cache (Windows, _UnbufferedReader).
+    unbuffered: bool = False
 
 
 @dataclass
@@ -988,6 +997,303 @@ def _pipelined_update(
 ByteProgress = Optional[Callable[[int], None]]
 
 
+# Queued reads for a disk image read directly by the --server engine (the
+# Autopsy evidence source) under the adaptive-buffer profiles (C1, C4). Reading
+# one buffer at a time leaves an SSD with a single request in flight, and every
+# algorithm then waits on the same reads. With several reads in flight (each
+# reader thread has its own file handle and reads whole Table 7 buffers at its
+# own offset), SSD/NVMe storage can deliver much more; the buffers are hashed
+# strictly in file order, so the digest is unchanged. Not used on spinning disks
+# or network shares (parallel offsets there cause seeks). The baseline (C0, C2),
+# threads-only (C3) and MD5 / SHA-256 profiles keep their plain 1 MiB reads.
+# How many reads are kept in flight adapts to the computer (direct_read_queue):
+# BLAKE3_DIRECT_READ_QUEUE sets a fixed number instead; 0 (or 1) turns queued
+# reads off.
+_DIRECT_READ_QUEUE_SETTING = os.environ.get("BLAKE3_DIRECT_READ_QUEUE", "").strip()
+DIRECT_READ_QUEUE_MAX = 8                 # SSDs gain little beyond about 8 reads in flight
+DIRECT_READ_QUEUE_MEMORY_SHARE = 16       # buffers use at most 1/16 of the free memory
+
+
+def direct_read_queue(chunk_size: int) -> int:
+    """Reads in flight for queued reads on this computer (0 = do not use them).
+
+    Adaptive by default: one read per physical core, from 2 up to
+    DIRECT_READ_QUEUE_MAX (a dual-core laptop keeps 2 in flight, a 6-core one
+    6), and lowered until its buffers (two per read, ``chunk_size`` each) fit in
+    1/16 of the free memory. Below 2 reads queued reads are not used and the
+    file is read as before.
+    """
+    if _DIRECT_READ_QUEUE_SETTING:
+        try:
+            fixed = int(_DIRECT_READ_QUEUE_SETTING)
+        except ValueError:
+            fixed = -1
+        if fixed >= 0:
+            return fixed if fixed > 1 else 0
+    depth = max(2, min(DIRECT_READ_QUEUE_MAX, physical_cpu_count()))
+    available = available_memory_bytes()
+    if available:
+        if available < 256 * MIB:
+            return 0                        # memory is very tight: read as before
+        budget = available // DIRECT_READ_QUEUE_MEMORY_SHARE
+        # Fewer reads when memory is short, but never fewer than 2 (64 MiB with
+        # 16 MiB buffers): with Autopsy running, free memory is often under 1 GiB,
+        # which used to turn queued reads off altogether.
+        while depth > 2 and depth * 2 * max(1, int(chunk_size)) > budget:
+            depth -= 1
+    return depth
+
+
+# Unbuffered reads (Windows): queued reads that go through the Windows file
+# cache are split by the cache manager into small synchronous requests, and its
+# read-ahead stops when the offsets jump between threads, so the SSD still sees
+# about one request at a time (measured: about 1 GiB/s, the same as plain 1 MiB
+# reads). Opened with FILE_FLAG_NO_BUFFERING, each Table 7 buffer is read straight
+# from the drive into a page-aligned buffer as one large request, the way disk
+# benchmarks and forensic imagers read, so several reads really are queued on the
+# drive at once. Any failure falls back to cached queued reads.
+# Off unless BLAKE3_DIRECT_READ_UNBUFFERED=1 (testing only). Unbuffered reads skip
+# the Windows file cache, so whatever part of the image the cache still holds
+# (from Autopsy's own reads or earlier passes) helps the Standard BLAKE3, SHA-256
+# and MD5 passes, which read through the cache, but not an unbuffered pass:
+# measured on RM#1.dd with Autopsy open, Standard BLAKE3 read the cached image at
+# 2.02 GiB/s while unbuffered Optimized BLAKE3 read the drive at 1.18 GiB/s.
+# Cached queued reads use the same cache as the other passes (4.45 GiB/s on a
+# cached image in io_probe.py), so every pass gets the same benefit from it.
+_UNBUFFERED_SETTING = os.environ.get("BLAKE3_DIRECT_READ_UNBUFFERED", "0").strip().lower()
+DIRECT_READ_UNBUFFERED = _UNBUFFERED_SETTING not in ("0", "false", "no", "off")
+
+
+def fits_in_memory(size_bytes: int) -> bool:
+    """True when a file of this size can stay in the file cache with room to spare.
+
+    Half of the free memory, the same margin as the module's per-file warm-up
+    and the standalone app's storage-bound check. Warming an image that only
+    just fits pushed Autopsy's own memory out to the page file, and the timed
+    passes after it then competed with paging on the same drive: measured on
+    RM#1.dd (3.73 GiB, about 4-5 GiB free with Autopsy open), Standard BLAKE3
+    and SHA-256 passes dropped at random to about 0.3 GiB/s.
+    """
+    available = available_memory_bytes()
+    return available is None or int(size_bytes) <= available // 2
+
+
+def use_unbuffered_reads(size_bytes: int, chunk_size: int) -> bool:
+    if not (_IS_WINDOWS and DIRECT_READ_UNBUFFERED and chunk_size % _UNBUFFERED_ALIGN == 0):
+        return False
+    return _UNBUFFERED_SETTING in ("1", "true", "yes", "on")
+_UNBUFFERED_ALIGN = 4096                  # covers 512-byte and 4 KiB sector drives
+_IS_WINDOWS = os.name == "nt"
+_K32: Any = None
+
+
+def _kernel32() -> Any:
+    """Our own kernel32 handle with typed functions (never the shared ctypes.windll)."""
+    global _K32
+    if _K32 is None:
+        from ctypes import wintypes
+
+        class _Overlapped(ctypes.Structure):
+            _fields_ = [("Internal", ctypes.c_size_t), ("InternalHigh", ctypes.c_size_t),
+                        ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD),
+                        ("hEvent", wintypes.HANDLE)]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                    wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.ReadFile.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+                                 ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(_Overlapped)]
+        k32.ReadFile.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        k32.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD, wintypes.DWORD]
+        k32.VirtualAlloc.restype = ctypes.c_void_p
+        k32.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD]
+        k32.VirtualFree.restype = wintypes.BOOL
+        k32.Overlapped = _Overlapped
+        k32.DWORD = wintypes.DWORD
+        _K32 = k32
+    return _K32
+
+
+class _PlainBuffer:
+    def __init__(self, size: int) -> None:
+        self.size = size
+        self.view = memoryview(bytearray(max(1, size)))
+
+    def release(self) -> None:
+        self.view.release()
+
+
+class _AlignedBuffer:
+    """Page-aligned memory from VirtualAlloc, as unbuffered reads require."""
+
+    def __init__(self, size: int) -> None:
+        k32 = _kernel32()
+        self.size = size
+        self.address = k32.VirtualAlloc(None, size, 0x3000, 0x04)   # MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE
+        if not self.address:
+            raise MemoryError("VirtualAlloc failed for a %d-byte read buffer" % size)
+        self.view = memoryview((ctypes.c_ubyte * size).from_address(self.address)).cast("B")
+
+    def release(self) -> None:
+        if self.address:
+            self.view.release()
+            _kernel32().VirtualFree(self.address, 0, 0x8000)        # MEM_RELEASE
+            self.address = None
+
+
+class _BufferedReader:
+    """Reads through the Windows file cache (any platform)."""
+
+    def __init__(self, path: Path) -> None:
+        self._file = open(path, "rb", buffering=0)
+
+    def read_at(self, offset: int, buffer: Any, length: int) -> int:
+        self._file.seek(offset)
+        got = 0
+        while got < length:
+            count = self._file.readinto(buffer.view[got:length])
+            if not count:
+                break
+            got += count
+        return got
+
+    def close(self) -> None:
+        self._file.close()
+
+
+class _UnbufferedReader:
+    """FILE_FLAG_NO_BUFFERING reads at an offset (Windows); one handle per thread."""
+
+    def __init__(self, path: Path) -> None:
+        k32 = _kernel32()
+        handle = k32.CreateFileW(str(path), 0x80000000, 0x7, None, 3, 0x20000000, None)
+        if handle is None or handle == ctypes.c_void_p(-1).value:
+            raise OSError(ctypes.get_last_error(), "unbuffered open failed: %s" % path)
+        self._k32, self._handle = k32, handle
+
+    def read_at(self, offset: int, buffer: Any, length: int) -> int:
+        # Unbuffered reads need a sector-multiple size; past the end of the file
+        # the system returns only the bytes that exist.
+        request = -(-length // _UNBUFFERED_ALIGN) * _UNBUFFERED_ALIGN
+        if request > buffer.size:
+            raise ValueError("unbuffered read larger than its buffer")
+        overlapped = self._k32.Overlapped()
+        overlapped.Offset = offset & 0xFFFFFFFF
+        overlapped.OffsetHigh = offset >> 32
+        done = self._k32.DWORD(0)
+        if not self._k32.ReadFile(self._handle, buffer.address, request, ctypes.byref(done),
+                                  ctypes.byref(overlapped)):
+            error = ctypes.get_last_error()
+            if error == 38:                    # ERROR_HANDLE_EOF
+                return 0
+            raise OSError(error, "unbuffered read failed at byte %d" % offset)
+        return min(int(done.value), length)
+
+    def close(self) -> None:
+        if self._handle:
+            self._k32.CloseHandle(self._handle)
+            self._handle = None
+
+
+def _queued_read_update(
+    hasher: Any, path: Path, size_bytes: int, block: int, depth: int,
+    progress: Optional[Callable[[int], None]] = None,
+    cancel: Optional[threading.Event] = None,
+    unbuffered: bool = False,
+) -> int:
+    """Hash ``path`` with ``depth`` reads in flight, in file order; returns bytes hashed.
+
+    Each reader takes a free buffer first and only then the next block number,
+    so the block the hasher needs next always already owns a buffer (no
+    deadlock with a bounded number of buffers). ``unbuffered`` reads bypass the
+    file cache (Windows, _UnbufferedReader).
+    """
+    block = max(1, int(block))
+    depth = max(1, int(depth))
+    count = (size_bytes + block - 1) // block
+    if count == 0:
+        return 0
+    if unbuffered:
+        if block % _UNBUFFERED_ALIGN:
+            raise ValueError("unbuffered reads need a buffer that is a multiple of 4 KiB")
+        make_buffer, make_reader = _AlignedBuffer, _UnbufferedReader
+        _UnbufferedReader(path).close()            # fail before anything is hashed
+    else:
+        make_buffer, make_reader = _PlainBuffer, _BufferedReader
+    buffers = []
+    free: "queue.Queue[Optional[Any]]" = queue.Queue()
+    ready: Dict[int, Tuple[Any, int]] = {}
+    failures: List[BaseException] = []
+    condition = threading.Condition()
+    next_block = [0]
+    stop = threading.Event()
+    workers: List[threading.Thread] = []
+    total = 0
+    try:
+        for _ in range(depth * 2):
+            buffers.append(make_buffer(block))
+            free.put(buffers[-1])
+
+        def reader() -> None:
+            try:
+                source = make_reader(path)
+                try:
+                    while not stop.is_set():
+                        buffer = free.get()
+                        if buffer is None:
+                            return
+                        with condition:
+                            index = next_block[0]
+                            if index >= count or stop.is_set():
+                                free.put(buffer)
+                                return
+                            next_block[0] = index + 1
+                        offset = index * block
+                        got = source.read_at(offset, buffer, min(block, size_bytes - offset))
+                        with condition:
+                            ready[index] = (buffer, got)
+                            condition.notify_all()
+                finally:
+                    source.close()
+            except BaseException as exc:  # handed to the hashing thread
+                with condition:
+                    failures.append(exc)
+                    condition.notify_all()
+
+        workers = [threading.Thread(target=reader, name="blake3-queued-read", daemon=True)
+                   for _ in range(min(depth, count))]
+        for worker in workers:
+            worker.start()
+        for index in range(count):
+            _check_cancelled(cancel)
+            with condition:
+                while index not in ready and not failures:
+                    condition.wait(0.5)
+                if index not in ready:
+                    raise failures[0]
+                buffer, got = ready.pop(index)
+            hasher.update(buffer.view[:got])
+            total += got
+            free.put(buffer)
+            if progress is not None:
+                progress(total)
+            if got < min(block, size_bytes - index * block):
+                break                      # short read: the caller reports it
+    finally:
+        stop.set()
+        for _ in workers:
+            free.put(None)
+        for worker in workers:
+            worker.join(timeout=10)
+        if not any(worker.is_alive() for worker in workers):
+            for buffer in buffers:         # never free memory a reader may still use
+                buffer.release()
+    return total
+
+
 def _check_cancelled(cancel: Optional[threading.Event]) -> None:
     if cancel is not None and cancel.is_set():
         raise OperationCancelled("hashing cancelled by user")
@@ -1356,7 +1662,12 @@ def _hash_file_with_policy(
             )
             with file_path.open("rb", buffering=0) as source:
                 mapped_ok = False
-                if policy.use_mmap and size_bytes:
+                if policy.queue_depth > 1 and size_bytes:
+                    actual = _queued_read_update(hasher, file_path, size_bytes, policy.chunk_size,
+                                                 policy.queue_depth, progress=progress,
+                                                 cancel=cancel, unbuffered=policy.unbuffered)
+                    mapped_ok = True       # done; skip the other read paths
+                elif policy.use_mmap and size_bytes:
                     try:
                         actual = _mapped_update(hasher, source, size_bytes,
                                                 progress=progress, cancel=cancel)
@@ -1682,6 +1993,8 @@ def serve_forever(
             request = json.loads(stripped.decode("utf-8"))
             if "batch" in request:
                 _serve_batch(source, sink, request, threads)
+            elif "path" in request:
+                _serve_path(source, sink, request, threads)
             else:
                 size_bytes = int(request["size"])
                 profile = str(request.get("profile", "blake3_optimized"))
@@ -1705,6 +2018,147 @@ def _serve_single(
     payload = _serve_one(source, size_bytes, profile, threads)
     sink.write((json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"))
     sink.flush()
+
+
+class _NoHash:
+    """Stands in for a hasher when a file is only read (cache warm-up)."""
+
+    def update(self, _data: Any) -> None:
+        pass
+
+
+def _serve_path(
+    source: BinaryIO,
+    sink: BinaryIO,
+    request: Dict[str, Any],
+    threads: Optional[int],
+) -> None:
+    """Hash a local file named in the request and write one JSON result line.
+
+    Used by the Autopsy module for a raw single-file disk image: streamed through
+    Autopsy, the image reaches the engine at the speed of Content.read() and the
+    data stream, whatever the algorithm. Read here, it is hashed exactly like a
+    large file in the standalone tool: hash_file_config for the BLAKE3 profiles
+    (Table 7 buffer; memory-mapped windows or background reads; physical cores for
+    the threaded profiles) and hash_file_reference for MD5 / SHA-256 (fixed 1 MiB
+    reads, one thread). The request carries no body ("size": 0); any body bytes
+    are consumed so the stream stays in step. An engine built before this form
+    hashes the zero-byte body instead, which the module detects at startup.
+    """
+    body = int(request.get("size", 0) or 0)
+    if body > 0:
+        _drain(source, body)
+    profile = str(request.get("profile", "blake3_optimized")).lower()
+    path = str(request.get("path", ""))
+    try:
+        size_bytes = os.path.getsize(path)
+        expected = request.get("expected_size")
+        if expected is not None and int(expected) != size_bytes:
+            raise ValueError("size mismatch: the data source has %d bytes, the file %s has %d"
+                             % (int(expected), path, size_bytes))
+        if request.get("warm") and not fits_in_memory(size_bytes):
+            # It cannot stay cached, so a warm-up would only cost time; every pass
+            # then reads from the drive alike.
+            payload = {"status": "ok", "digest": "", "bytes_read": size_bytes, "profile": profile,
+                       "io_source": "cache warm-up skipped (larger than free memory)",
+                       "elapsed_ms": 0.0, "message": ""}
+            sink.write((json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"))
+            sink.flush()
+            return
+        if request.get("warm"):
+            # Untimed cache warm-up before a timed pass: read the whole file through
+            # the file cache (cached queued reads), hash nothing. Every algorithm's
+            # pass is preceded by one, so each starts with the image in memory when
+            # it fits there (measured on RM#1.dd: Standard BLAKE3 5.48 s cold,
+            # 1.81 s cached; Optimized BLAKE3 0.91 s cached).
+            started = time.perf_counter()
+            block = adaptive_chunk_size(size_bytes)
+            done = _queued_read_update(_NoHash(), Path(path), size_bytes, block,
+                                       direct_read_queue(block) or 2)
+            payload = {"status": "ok" if done == size_bytes else "error", "digest": "",
+                       "bytes_read": done, "profile": profile, "io_source": "cache warm-up",
+                       "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 3),
+                       "message": "" if done == size_bytes else "short read during warm-up"}
+            sink.write((json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"))
+            sink.flush()
+            return
+        if profile in STREAM_CONFIG_PROFILES:
+            config = CONFIGS_BY_KEY[STREAM_CONFIG_PROFILES[profile]]
+            if _uses_queued_reads(config, path, size_bytes):
+                result = hash_file_queued(path, config, threads=threads)
+            elif config.adaptive_buffer and size_bytes >= MMAP_MIN_BYTES and not fits_in_memory(size_bytes):
+                result = _hash_large_sequential(path, config, threads)
+            else:
+                result = hash_file_config(path, config, threads=threads)
+        elif profile in ("md5", "sha1", "sha256"):
+            result = hash_file_reference(path, profile)
+        else:
+            raise ValueError("unsupported hashing profile: %s" % profile)
+        payload = result.to_dict()
+        payload["profile"] = profile
+        payload["io_source"] = "direct file read"
+    except Exception as exc:
+        payload = {"status": "error", "message": str(exc), "digest": "", "bytes_read": 0,
+                   "profile": profile, "io_source": "direct file read"}
+    sink.write((json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"))
+    sink.flush()
+
+
+def _uses_queued_reads(config: TechniqueConfig, path: str, size_bytes: int) -> bool:
+    """Queued reads for an adaptive-buffer profile on a large file that can stay cached.
+
+    Only when the image fits in half of the free memory (fits_in_memory), where
+    it is read from the file cache. An image too large for that is read from the
+    drive by every pass, and parallel reads at several offsets then make hard
+    disks and USB drives seek (measured on PC.dd, 20 GiB, about 170 MiB/s drive:
+    Optimized BLAKE3 1.08x slower than the sequential passes). Such an image is
+    read sequentially instead (_hash_large_sequential).
+    """
+    return (config.adaptive_buffer and size_bytes >= MMAP_MIN_BYTES
+            and fits_in_memory(size_bytes)
+            and not prefers_sequential_io(path)
+            and direct_read_queue(adaptive_chunk_size(size_bytes)) > 1)
+
+
+def _hash_large_sequential(path: str, config: TechniqueConfig, threads: Optional[int]) -> HashResult:
+    """Adaptive-buffer profile on an image that cannot stay cached: one sequential
+    pass with a background thread reading the next Table 7 buffer while all
+    cores hash the current one, so the drive is read in order like the other
+    passes, and hashing overlaps the reading."""
+    result = hash_file_config(path, config, threads=threads, allow_mmap=False)
+    result.io_strategy = result.io_strategy.replace(
+        "mapping disabled", "sequential read, larger than half of free memory")
+    return result
+
+
+def hash_file_queued(path: os.PathLike[str] | str, config: TechniqueConfig, *,
+                     threads: Optional[int] = None) -> HashResult:
+    """``hash_file_config`` with queued reads (direct evidence reads, direct_read_queue)."""
+    size_bytes = os.path.getsize(path)
+    policy = policy_for_config(config, size_bytes, threads=threads)
+    depth = direct_read_queue(policy.chunk_size)
+    if depth < 2:                          # memory is very tight: read as before
+        return hash_file_config(path, config, threads=threads)
+    threads_text = "multithread" if policy.max_threads > 1 else "single-thread"
+    policy = replace(
+        policy, use_mmap=False, pipelined=False, queue_depth=depth,
+        strategy="adaptive-buffer(queued reads, %d in flight)+%s" % (depth, threads_text))
+    labels = dict(profile=config.key, simd_tier=detected_simd_tier() + " (held constant)")
+    note = ""
+    if use_unbuffered_reads(size_bytes, policy.chunk_size):
+        fast = replace(policy, unbuffered=True,
+                       strategy="adaptive-buffer(queued unbuffered reads, %d in flight)+%s"
+                       % (depth, threads_text))
+        result = _hash_file_with_policy(Path(path), fast, **labels)
+        if result.status == "ok":
+            return result
+        note = result.error or "unknown error"
+    # Cached queued reads: other platforms, or unbuffered reads failed (a fresh pass,
+    # so the digest never mixes the two).
+    result = _hash_file_with_policy(Path(path), policy, **labels)
+    if note:
+        result.io_strategy += " (unbuffered reads failed: %s)" % note[:160]
+    return result
 
 
 def _drain(source: BinaryIO, size_bytes: int) -> int:
@@ -2696,9 +3150,43 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def disable_power_throttling() -> bool:
+    """Opt this process out of Windows power throttling (EcoQoS / efficiency mode).
+
+    The engine Autopsy starts has no window, and Windows often moves such a
+    process to efficiency mode, which lowers its clock speed at unpredictable
+    moments: long multithreaded passes suffer most (measured on RM#1.dd: the
+    Optimized BLAKE3 pass took 0.91 s run directly, 4.62 s as Autopsy's engine).
+    The standalone app opts out the same way (main_app.disable_power_throttling).
+    Applies to every request, so all algorithms run under the same conditions.
+    """
+    if os.name != "nt":
+        return False
+    try:
+        from ctypes import wintypes
+
+        class _PowerThrottlingState(ctypes.Structure):
+            _fields_ = [("Version", wintypes.ULONG), ("ControlMask", wintypes.ULONG),
+                        ("StateMask", wintypes.ULONG)]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                              wintypes.DWORD]
+        k32.SetProcessInformation.restype = wintypes.BOOL
+        # Version 1, control EXECUTION_SPEED (0x1), state 0 = never throttle;
+        # 4 = ProcessPowerThrottling.
+        state = _PowerThrottlingState(1, 0x1, 0)
+        return bool(k32.SetProcessInformation(k32.GetCurrentProcess(), 4,
+                                              ctypes.byref(state), ctypes.sizeof(state)))
+    except Exception:
+        return False
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.server:
+        disable_power_throttling()
         return serve_forever(threads=args.threads)
     for stream in (sys.stdout, sys.stderr):
         try:

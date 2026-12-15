@@ -498,6 +498,22 @@ def time_on_sample(report: Dict[str, Any], extras: Sequence[str], pool=None, pro
             "inside": timing["inside"], "full_files": timing["files"], "full_bytes": timing["bytes"]}
 
 
+ALGORITHM_KEYS = ("blake3", "blake3_standard", "sha256", "md5")
+
+
+def algorithm_total(report: Dict[str, Any]) -> Optional[Tuple[float, bool]]:
+    """(seconds, timed on a sample) summed over every algorithm pass in the Time by algorithm table.
+
+    Used for the "total time, all passes" figure, so it equals the sum of the table's times.
+    None when the table is not shown.
+    """
+    timing = algorithm_timing(report)
+    if not timing:
+        return None
+    seconds = timing["seconds"]
+    return sum(seconds[k] for k in ALGORITHM_KEYS if k in seconds), bool(timing.get("sample"))
+
+
 def algorithm_timing(report: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Which timed passes the Time by algorithm table shows.
 
@@ -2589,7 +2605,13 @@ class HashPage(Page):
                 format_size(sum(r.get("size_bytes", 0) for r in inside)), plural(len(images), "disk image")), None))
         else:
             figures.append((fmt_rate(report.get("blake3_throughput_mib_s")), "Optimized BLAKE3 speed", None))
-        figures.append((fmt_duration_ms(report.get("run_ms") or 0.0), "total time, all passes", None))
+        total = algorithm_total(report)
+        if total is not None:       # the sum of the times in the Time by algorithm table
+            total_seconds, on_sample = total
+            figures.append((fmt_duration_ms(total_seconds * 1000),
+                            "total time, all passes" + (", on the sample" if on_sample else ""), None))
+        else:
+            figures.append((fmt_duration_ms(report.get("run_ms") or 0.0), "total time, all passes", None))
         self._verdict.set(word, tone, sentence, figures)
         self._verdict.pack(fill="x", pady=(0, S(18)), before=self._results)
         notes = []
@@ -2765,7 +2787,7 @@ class HashPage(Page):
         if not path:
             return
         try:
-            write_xlsx(path, "Hash list", hash_list_rows(self._report))
+            write_xlsx(path, "Hash list", hash_list_rows(self._report, all_hashes=True))
         except OSError as exc:
             messagebox.showerror("Could not save", "The hash list could not be saved: %s\n\nIf the file is open "
                                  "in Excel, close it and try again." % exc)
@@ -2774,9 +2796,19 @@ class HashPage(Page):
         self._meter.set("Hash list saved to %s" % os.path.basename(path), 1.0, tone="ok")
 
 
-def hash_list_rows(report: Dict[str, Any]) -> List[List[Any]]:
-    """Header plus one row per hashed file: its name, its path and its Optimized BLAKE3 hash."""
-    rows: List[List[Any]] = [["File name", "Path", "Hash value (BLAKE3)"]]
+def hash_list_rows(report: Dict[str, Any], all_hashes: bool = False) -> List[List[Any]]:
+    """Header plus one row per hashed file: its name, its path and its Optimized BLAKE3 hash.
+
+    With all_hashes, also every other hash that was computed (SHA-256, MD5), except Standard
+    BLAKE3, which is identical to Optimized BLAKE3.
+    """
+    extras: List[Tuple[str, str]] = []
+    if all_hashes:
+        ok = [r for r in report["files"] if r["status"] == "ok"]
+        extras = [(key, name) for key, name in (("sha256", "SHA-256"), ("md5", "MD5"))
+                  if any(r.get(key) for r in ok)]
+    rows: List[List[Any]] = [["File name", "Path", "Hash value (BLAKE3)"]
+                             + ["Hash value (%s)" % name for _key, name in extras]]
     for record in report["files"]:
         if record["status"] != "ok" or not record.get("blake3"):
             continue
@@ -2785,7 +2817,7 @@ def hash_list_rows(report: Dict[str, Any]) -> List[List[Any]]:
             path = "%s%s" % (record["inside_image"], record.get("inner_path", ""))
         else:
             name, path = record.get("name", ""), record.get("path", "")
-        rows.append([name, path, record["blake3"]])
+        rows.append([name, path, record["blake3"]] + [record.get(key, "") for key, _name in extras])
     return rows
 
 
